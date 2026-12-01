@@ -1,0 +1,178 @@
+# Herdr TUI 与 App 镜像
+
+把 Herdr TUI 和 Herdr App 的终端对接起来：同一次会话可以在两个前端操作，窗格、标签、名称和 Agent 状态自动同步，两个前端各自保留滚动位置和窗格布局。
+
+| 方向 | 镜像视图 | 手动入口 |
+| --- | --- | --- |
+| App → TUI | Core 的 `hc attach --keep-source-size` | TUI 动作 `hc: attach a terminal`，或只读的 `hc: watch a terminal` |
+| TUI → App | `plugin/bin/tui-view.js` | App 命令面板的「连接 TUI 终端」 |
+
+## 工作方式
+
+一个本地同步服务（`plugin/bin/sync.js`）读取两端布局，维护共享映射并抑制重复创建。终端程序只在创建它的一端运行，另一端是镜像视图：App → TUI 由 Core 按 TUI 窗格的行列数投影视口，TUI → App 由 `herdr terminal session observe --live` 送出带光标的 ANSI 帧。输入、滚轮和焦点事件按方向回送到源终端。
+
+## 功能
+
+- **自动同步**：两端新开的本地终端出现在对端对应标签；关闭、重命名和 Agent 状态同步。映射记录在 `sync-state.json`，服务重启后沿用。
+- **终端身份**：App 镜像标签显示源终端的前台程序名（`bash`、`pi` 等），来自 TUI 的 `pane.process_info`；手动命名的标签和 Agent 名称保持不变。
+- **右键转发**：镜像界面右键打开 App 菜单，**Send right-clicks to pane** 开启后，右键按下、拖拽、松开转发给源程序；源程序未开启鼠标上报时该选项不生效。Shift + 右键始终打开 App 菜单。
+- **独立滚动**：滚轮、Page Up、Page Down 只改变当前镜像的视口位置，源终端保持原位，回到底部即恢复跟随。左键拖选由 App 处理。
+- **焦点尺寸**：App 中聚焦镜像时，源终端按 App 窗格尺寸重排；焦点回到 TUI 或关闭 App 后恢复 TUI 布局。同一时刻只有一个前端决定尺寸。
+- **Agent 状态**：App 的 Agents 列表使用源终端的 Agent 名称与状态，同步服务订阅 TUI 状态事件并经 `agents.sock` 推送，布局查询在独立线程运行。
+
+## 目录结构
+
+```
+plugin/          Herdr TUI 插件（同步服务、镜像视图、App 模块源码）
+patches/         三个上游补丁
+build/           准备源码、构建、Zig 依赖缓存脚本
+install.sh       安装到本机
+herdr-cli/       上游 Herdr TUI 源码（不入库）
+herdr-app/       上游 Herdr App 源码（不入库）
+herdr-core/      上游 Herdr Core 源码（不入库）
+```
+
+## 依赖与版本
+
+| 组件 | 版本 | 补丁 | 产物 |
+| --- | --- | --- | --- |
+| Herdr TUI | `0.9.5` | `patches/herdr-0.9.5.patch` | `herdr` |
+| Herdr App | `0.1.18` | `patches/herdr-app-0.1.18.patch` | `herdr-app` |
+| Herdr Core | `0.1.22` | `patches/herdr-core-0.1.22.patch` | `herdr-core`（含 `hc`） |
+
+构建工具链：
+
+- Rust `1.96.1`，由各上游仓库的 `rust-toolchain.toml` 固定。
+- Zig `0.16.0`，用于 TUI 和 Core 的 Ghostty 绑定。
+- LLVM 18 的 `clang` 与 `libclang`，仅构建 App 需要。
+- Node.js 22 或更高版本，运行插件。
+
+三个组件必须使用同一批补丁构建：镜像视图与 `--keep-source-size`、`terminal.session.observe`、鼠标上报帧在协议上互相对应，只升级其中一个组件会缺少对应能力。
+
+## 构建
+
+### 1. 准备上游源码
+
+在仓库根目录克隆三个上游仓库，`build/prepare.sh` 会切到补丁对应的基线提交：
+
+```bash
+git clone https://github.com/herdrdev/herdr.git herdr-cli
+git clone https://github.com/herdrdev/herdr-app.git herdr-app
+git clone https://github.com/herdrdev/herdr-core.git herdr-core
+```
+
+### 2. 应用补丁
+
+```bash
+./build/prepare.sh
+```
+
+脚本要求工作区干净，逐个切到基线提交（TUI `2ecf19a`、App `9a9ae13`、Core `6e29846`），`git apply --check` 通过后再应用补丁。
+
+### 3. 构建
+
+```bash
+./build/build.sh tui
+./build/build.sh core
+./build/build.sh app
+```
+
+构建脚本使用的环境变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `BUILD_ROOT` | `<仓库>/.build` | 工具链缓存、Zig 缓存和产物根目录 |
+| `BUILD_JOBS` | `3` | 并行任务数 |
+| `ZIG_REAL` | 无 | Zig 可执行文件，`build/zig-build` 通过它调用 |
+| `SYSROOT` | `$BUILD_ROOT/sysroot/usr` | 提供 LLVM 18 与系统库，仅 App 使用 |
+| `UPSTREAM_TUI`、`UPSTREAM_APP`、`UPSTREAM_CORE` | 仓库根目录下同名目录 | 上游源码位置 |
+
+Zig 依赖需要联网下载。构建日志出现 `HTTP` 拉取失败时，按日志补齐缓存后重新构建：
+
+```bash
+ZIG_ROOT=$BUILD_ROOT ZIG_REAL=/path/to/zig ./build/fetch-zig-deps.py build.log
+```
+
+产物位于 `$BUILD_ROOT/target/{tui,core,app}/release/`。
+
+### 4. 输出
+
+| 组件 | 产物 |
+| --- | --- |
+| TUI | `target/tui/release/herdr` |
+| Core | `target/core/release/herdr-core` |
+| App | `target/app/release/herdr-app` |
+
+## 安装到本机
+
+```bash
+# 已构建
+./install.sh
+
+# 使用现成二进制目录，其中包含 herdr、herdr-core、herdr-app
+./install.sh --binaries /path/to/bin
+```
+
+脚本依次执行：
+
+1. 备份现有二进制到 `~/.local/share/herdr-tools/backups/<时间戳>/`。
+2. 安装 `~/.local/bin/herdr`、`~/.local/bin/herdr-core`，并保持 `~/.local/bin/hc` 指向 `herdr-core`。
+3. 安装 `~/.local/share/herdr-app/herdr-app`（沿用 `~/.local/bin/herdr-app` 的软链目标）。
+4. 复制 App 模块到 `~/.config/herdr-app/mods/herdr-tui/`。
+5. 链接 TUI 插件：`herdr plugin link --enabled <仓库>/plugin`。
+
+完成后重启使新版本生效：
+
+```bash
+herdr server live-handoff --import-exe ~/.local/bin/herdr --expected-protocol 22 --expected-version 0.9.5
+herdr-app do app.quit; herdr-app >/dev/null 2>&1 &
+hc server restart
+```
+
+TUI 的热切换保留现有窗格和程序；Core 重启后 holder 进程继续持有终端，程序不中断。
+
+手工安装时，除上述四个文件外还需要：
+
+```bash
+herdr plugin link --enabled "$PWD/plugin"
+```
+
+插件 ID 为 `local.herdr-bridge`。插件状态和映射位于 `~/.local/state/herdr/plugins/local.herdr-bridge/`，重新链接不会丢失映射。
+
+## 配置
+
+自动同步开关在 `~/.config/herdr/plugins/config/local.herdr-bridge/sync.json`，两个方向默认开启，服务在下一轮同步时读取：
+
+```json
+{
+  "appToTui": true,
+  "tuiToApp": true
+}
+```
+
+关闭联动随镜像创建方向启停：关闭一个自动镜像窗格会同时结束配对端。设为 `false` 时，已有窗格仍可交互，两个手动入口照常可用。
+
+## 使用
+
+- **自动镜像**：在任一端新开本地终端，对端对应标签中出现镜像。窗格分割方向和比例由两端各自管理。
+- **手动连接**：TUI 用 `hc: attach a terminal` 选终端，App 用命令面板的「连接 TUI 终端」；App 入口支持空窗口。
+- **右键**：镜像中右键打开 App 菜单，选择 **Send right-clicks to pane** 后右键事件转发给源程序。设置按终端保存在 `herdr.right-click` 标签。Shift + 右键始终打开 App 菜单。
+- **选中与滚动**：左键拖选、滚轮、Page Up、Page Down 作用于当前镜像；源终端不受影响。
+- **尺寸**：App 聚焦镜像时源终端按 App 窗格重排，回到 TUI 或关闭 App 后恢复。App 的 Agents 页同样按可见窗格决定尺寸。
+- **Agents**：App 的 Agents 列表显示源终端的 Agent 名称与状态，终端在两端之间移动后仍按终端 ID 对应。
+
+## 故障排查
+
+| 现象 | 处理 |
+| --- | --- |
+| 镜像没有随对端出现 | 查看 `~/.local/state/herdr/plugins/local.herdr-bridge/sync.log`；`bash plugin/scripts/ensure-sync.sh` 重新拉起 watcher |
+| 方向开关不生效 | 确认 `sync.json` 是合法 JSON，值为布尔；服务在下一轮同步时读取 |
+| 右键没有到达源程序 | 源程序需开启鼠标上报；镜像需处于实时状态（未滚动到历史） |
+| 镜像尺寸不对 | 确认三个组件都来自同一批补丁；聚焦一次镜像触发重新测量 |
+| 需要回到旧版本 | 从 `~/.local/share/herdr-tools/backups/<时间戳>/` 复制回对应路径，再按上文重启 |
+
+映射状态在 `sync-state.json`，watcher 停止时不会清理；删除该文件会重新建立映射。
+
+## 许可
+
+插件与构建脚本见 `LICENSE`。App 模块的许可与署名见 `plugin/app/LICENSE` 和 `plugin/app/NOTICE`。

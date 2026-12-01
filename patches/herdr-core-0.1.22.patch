@@ -1,0 +1,980 @@
+diff --git a/crates/ghostty-vt/src/lib.rs b/crates/ghostty-vt/src/lib.rs
+index 02e0b5db107d1cf5ab75b247e7ccc8b3ec04cd6e..9cc69abfdb76b68bd407300f743c30ea34ff7411 100644
+--- a/crates/ghostty-vt/src/lib.rs
++++ b/crates/ghostty-vt/src/lib.rs
+@@ -3,6 +3,9 @@
+ use std::ffi::c_void;
+ use std::ptr;
+ 
++mod viewport;
++pub use viewport::Viewport;
++
+ mod ffi {
+     use std::ffi::c_void;
+ 
+@@ -13,6 +16,7 @@ mod ffi {
+     pub type KeyEvent = *mut c_void;
+     pub type MouseEncoder = *mut c_void;
+     pub type MouseEvent = *mut c_void;
++    pub type RenderState = *mut c_void;
+ 
+     #[repr(C)]
+     pub struct MouseSize {
+@@ -50,7 +54,10 @@ mod ffi {
+     pub const OPT_MODE_DEFAULT: i32 = 33;
+     pub const DATA_COLS: i32 = 1;
+     pub const DATA_ROWS: i32 = 2;
++    pub const DATA_CURSOR_X: i32 = 3;
++    pub const DATA_CURSOR_Y: i32 = 4;
+     pub const DATA_ACTIVE_SCREEN: i32 = 6;
++    pub const DATA_KITTY_KEYBOARD_FLAGS: i32 = 8;
+     pub const DATA_SCROLLBAR: i32 = 9;
+     pub const DATA_TITLE: i32 = 12;
+     pub const DATA_COLOR_FOREGROUND_DEFAULT: i32 = 22;
+@@ -60,7 +67,13 @@ mod ffi {
+     pub const FORMAT_PLAIN: i32 = 0;
+     pub const FORMAT_VT: i32 = 1;
+     pub const POINT_ACTIVE: i32 = 0;
++    pub const POINT_SCREEN: i32 = 2;
+     pub const POINT_HISTORY: i32 = 3;
++    pub const CELL_DATA_WIDE: i32 = 3;
++    pub const CELL_WIDE: i32 = 1;
++    pub const CELL_SPACER_TAIL: i32 = 2;
++    pub const RENDER_STATE_DATA_CURSOR_VISUAL_STYLE: i32 = 10;
++    pub const CURSOR_SHAPE_BLOCK: i32 = 1;
+ 
+     #[repr(C)]
+     #[derive(Default)]
+@@ -205,6 +218,12 @@ mod ffi {
+         pub fn ghostty_color_scheme_report_encode(scheme: i32, buf: *mut u8, cap: usize, len: *mut usize) -> i32;
+         pub fn ghostty_terminal_resize(t: Terminal, cols: u16, rows: u16, cw: u32, ch: u32) -> i32;
+         pub fn ghostty_terminal_grid_ref(t: Terminal, point: Point, out: *mut GridRef) -> i32;
++        pub fn ghostty_grid_ref_cell(grid: *const GridRef, out: *mut u64) -> i32;
++        pub fn ghostty_cell_get(cell: u64, data: i32, out: *mut c_void) -> i32;
++        pub fn ghostty_render_state_new(alloc: *const c_void, out: *mut RenderState) -> i32;
++        pub fn ghostty_render_state_update(state: RenderState, t: Terminal) -> i32;
++        pub fn ghostty_render_state_get(state: RenderState, data: i32, out: *mut c_void) -> i32;
++        pub fn ghostty_render_state_free(state: RenderState);
+         pub fn ghostty_formatter_terminal_new(
+             alloc: *const c_void,
+             out: *mut Formatter,
+@@ -680,6 +699,10 @@ impl Terminal {
+             },
+             selection: selection.map_or(ptr::null(), |s| s as *const _),
+         };
++        self.format_options(opts)
++    }
++
++    fn format_options(&self, opts: ffi::FormatterOptions) -> Vec<u8> {
+         let mut f = ptr::null_mut();
+         if unsafe { ffi::ghostty_formatter_terminal_new(ptr::null(), &mut f, self.raw, opts) } != ffi::SUCCESS {
+             return Vec::new();
+diff --git a/crates/ghostty-vt/src/viewport.rs b/crates/ghostty-vt/src/viewport.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f3fa974d1b2ec0a0cb9727a480029ac06379e85
+--- /dev/null
++++ b/crates/ghostty-vt/src/viewport.rs
+@@ -0,0 +1,170 @@
++use super::{Terminal, ffi};
++use std::io::Write as _;
++use std::ptr;
++
++/// 每个镜像在源网格上独立定位画面和历史。
++pub struct Viewport {
++    offset: u32,
++    live_top: Option<(bool, u32)>,
++    render: Option<RenderState>,
++}
++
++impl Viewport {
++    pub fn new(history: usize) -> Self {
++        Self { offset: u32::try_from(history).unwrap_or(u32::MAX), live_top: None, render: None }
++    }
++
++    pub fn scroll(&mut self, lines: i32) -> bool {
++        let top = self.live_top.map_or(0, |(_, top)| top);
++        let offset = self.offset.saturating_add_signed(lines).min(top);
++        std::mem::replace(&mut self.offset, offset) != offset
++    }
++
++    pub fn follow(&mut self) -> bool {
++        std::mem::take(&mut self.offset) != 0
++    }
++
++    pub fn paint(&mut self, terminal: &Terminal, (cols, rows): (u16, u16)) -> Vec<u8> {
++        let (source_cols, source_rows) = terminal.size();
++        let cols = cols.max(1).min(source_cols);
++        let rows = rows.max(1).min(source_rows);
++        let (mut x, mut y, mut keys) = (0u16, 0u16, 0u8);
++        unsafe {
++            ffi::ghostty_terminal_get(terminal.raw, ffi::DATA_CURSOR_X, (&raw mut x).cast());
++            ffi::ghostty_terminal_get(terminal.raw, ffi::DATA_CURSOR_Y, (&raw mut y).cast());
++            ffi::ghostty_terminal_get(terminal.raw, ffi::DATA_KITTY_KEYBOARD_FLAGS, (&raw mut keys).cast());
++        }
++        let shape = self.cursor_shape(terminal);
++        let cursor_visible = terminal.dec_mode(25);
++        let history = terminal.history_rows();
++        let alt = terminal.alt_screen();
++        let bottom = source_rows.saturating_sub(rows);
++        let first_live_row = if cursor_visible { bottom.min(y.saturating_sub(rows - 1)) } else { bottom };
++        let live_top = history + u32::from(first_live_row);
++        if let Some((was_alt, previous_top)) = self.live_top {
++            if was_alt != alt {
++                self.offset = 0;
++            } else if self.offset != 0 {
++                self.offset = self.offset.saturating_add(live_top).saturating_sub(previous_top);
++            }
++        }
++        self.offset = self.offset.min(live_top);
++        self.live_top = Some((alt, live_top));
++        let top = live_top - self.offset;
++        let show_cursor = cursor_visible && self.offset == 0;
++        let left = if show_cursor { x.saturating_add(1).saturating_sub(cols) } else { 0 };
++        let right = left + cols - 1;
++
++        // 光标定位和网格裁剪都以镜像尺寸为准。每一行从绝对坐标绘制。
++        let mut out = b"\x1b[?2026h\x1b[?25l\x1b[?7l\x1b[?6l\x1b[?69l\x1b[r\x1b[0m\x1b[H\x1b[J\x1b[>4;0m".to_vec();
++        let mut keyboard = true;
++        for row in 0..rows {
++            let source_row = top + u32::from(row);
++            let mut first = left;
++            let mut last = right;
++            if wide_at(terminal, first, source_row) == ffi::CELL_SPACER_TAIL {
++                first += 1;
++            }
++            if wide_at(terminal, last, source_row) == ffi::CELL_WIDE {
++                let Some(column) = last.checked_sub(1) else { continue };
++                last = column;
++            }
++            if first > last {
++                continue;
++            }
++            let Some(selection) = terminal.select(ffi::POINT_SCREEN, (first, source_row), (last, source_row)) else {
++                continue;
++            };
++            let _ = write!(out, "\x1b[{};{}H\x1b[0m", row + 1, first - left + 1);
++            out.extend(terminal.format_options(ffi::FormatterOptions {
++                size: size_of::<ffi::FormatterOptions>(),
++                emit: ffi::FORMAT_VT,
++                unwrap: false,
++                trim: false,
++                extra: ffi::TerminalExtra {
++                    size: size_of::<ffi::TerminalExtra>(),
++                    keyboard: std::mem::take(&mut keyboard),
++                    screen: ffi::ScreenExtra { size: size_of::<ffi::ScreenExtra>(), ..Default::default() },
++                    ..Default::default()
++                },
++                selection: &selection,
++            }));
++        }
++        out.extend(b"\x1b[0m\x1b[?1000h\x1b[?1006h\x1b[?1004h");
++        for mode in [1, 66, 67, 2004] {
++            let state = if terminal.dec_mode(mode) { 'h' } else { 'l' };
++            let _ = write!(out, "\x1b[?{mode}{state}");
++        }
++        let _ = write!(out, "\x1b[={keys};1u");
++        if show_cursor {
++            let row = history + u32::from(y) - top;
++            // DECSCUSR: 竖线 5/6、下划线 3/4、方块 1/2，偶数不闪烁。
++            let base = match shape {
++                0 => 5,
++                2 => 3,
++                _ => 1,
++            };
++            let code = base + u8::from(!terminal.dec_mode(12));
++            let _ = write!(out, "\x1b[{};{}H\x1b[{code} q\x1b[?25h", row + 1, x - left + 1);
++        }
++        let title = terminal.title();
++        let _ = write!(out, "\x1b]2;{title}\x1b\\");
++        out.extend(b"\x1b[?2026l");
++        out
++    }
++
++    /// 光标形状只由渲染状态给出：终端数据接口里没有这一项。
++    fn cursor_shape(&mut self, terminal: &Terminal) -> i32 {
++        let render = self.render.get_or_insert_with(|| RenderState::new().unwrap_or(RenderState { raw: ptr::null_mut() }));
++        render.cursor_shape(terminal)
++    }
++}
++
++struct RenderState {
++    raw: ffi::RenderState,
++}
++
++// 句柄只在持有它的镜像里按顺序使用，libghostty 不保留线程状态。
++unsafe impl Send for RenderState {}
++
++impl RenderState {
++    fn new() -> Option<Self> {
++        let mut raw = ptr::null_mut();
++        (unsafe { ffi::ghostty_render_state_new(ptr::null(), &raw mut raw) } == ffi::SUCCESS).then_some(Self { raw })
++    }
++
++    fn cursor_shape(&mut self, terminal: &Terminal) -> i32 {
++        if self.raw.is_null() {
++            return ffi::CURSOR_SHAPE_BLOCK;
++        }
++        let mut shape = ffi::CURSOR_SHAPE_BLOCK;
++        unsafe {
++            if ffi::ghostty_render_state_update(self.raw, terminal.raw) != ffi::SUCCESS {
++                return ffi::CURSOR_SHAPE_BLOCK;
++            }
++            ffi::ghostty_render_state_get(self.raw, ffi::RENDER_STATE_DATA_CURSOR_VISUAL_STYLE, (&raw mut shape).cast());
++        }
++        shape
++    }
++}
++
++impl Drop for RenderState {
++    fn drop(&mut self) {
++        if !self.raw.is_null() {
++            unsafe { ffi::ghostty_render_state_free(self.raw) };
++        }
++    }
++}
++
++fn wide_at(terminal: &Terminal, column: u16, row: u32) -> i32 {
++    let mut wide: i32 = 0;
++    if let Some(grid) = terminal.grid_ref(ffi::POINT_SCREEN, column, row) {
++        let mut cell = 0u64;
++        unsafe {
++            if ffi::ghostty_grid_ref_cell(&grid, &raw mut cell) == ffi::SUCCESS {
++                ffi::ghostty_cell_get(cell, ffi::CELL_DATA_WIDE, (&raw mut wide).cast());
++            }
++        }
++    }
++    wide
++}
+diff --git a/crates/herdr-core/src/api.rs b/crates/herdr-core/src/api.rs
+index 06889e5d4f69918321920078e04a05c80ae856a5..6fde3d1adc36966a3502e2acf7854ccea8ea45aa 100644
+--- a/crates/herdr-core/src/api.rs
++++ b/crates/herdr-core/src/api.rs
+@@ -21,6 +21,7 @@ pub const FEATURES: &[&str] = &[
+     "status",
+     "shell",
+     "resize_notifications",
++    crate::wire::VIEWPORT_FEATURE,
+     "automatic_input",
+     "restart_environment",
+     "put_chunks",
+@@ -467,6 +468,7 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
+     }
+     let req = crate::viewers::AttachRequest {
+         observe: p.observe,
++        keep_source_size: p.keep_source_size,
+         resize_notifications: p.resize_notifications,
+         history: p.history,
+         size: (p.cols, p.rows),
+diff --git a/crates/herdr-core/src/api/types.rs b/crates/herdr-core/src/api/types.rs
+index ce42234d2ab1843ad90de77d74edcf14c5fa80eb..df803dd971a9f0a49f9c5c7c8f39069fa336b3fd 100644
+--- a/crates/herdr-core/src/api/types.rs
++++ b/crates/herdr-core/src/api/types.rs
+@@ -401,6 +401,10 @@ pub struct AttachParams {
+     #[arg(long)]
+     #[serde(default)]
+     pub observe: bool,
++    /// Type and scroll in a separate viewport while the source viewer controls terminal dimensions.
++    #[arg(long, conflicts_with = "observe")]
++    #[serde(default)]
++    pub keep_source_size: bool,
+     /// Observer understands core-to-viewer RESIZE before replacement paints.
+     #[arg(skip)]
+     #[serde(default)]
+@@ -430,8 +434,9 @@ pub struct AttachParams {
+ 
+ #[derive(Serialize, JsonSchema)]
+ pub struct AttachResult {
+-    /// Stream channel: first paint, then live bytes. Send keys as DATA on it;
+-    /// RESIZE, FOCUS, FACTS, CREDIT and CLOSE frames control it.
++    /// Stream channel for terminal output. Send keys as DATA and use RESIZE,
++    /// FOCUS, FACTS, CREDIT and CLOSE to control the stream. With keep_source_size,
++    /// SCROLL moves through the viewer's history.
+     pub channel: u32,
+     pub terminal: Public,
+     /// True only when the entire path sends RESIZE before replacement paints.
+diff --git a/crates/herdr-core/src/attach.rs b/crates/herdr-core/src/attach.rs
+index d638d08fda61ab8ad106a2070a3568c49462a32a..b43c5edcec55a513183f40ac06dae3ad3d650710 100644
+--- a/crates/herdr-core/src/attach.rs
++++ b/crates/herdr-core/src/attach.rs
+@@ -164,7 +164,53 @@ fn parse_rgb(body: &[u8]) -> Option<String> {
+     Some(format!("#{:02x}{:02x}{:02x}", byte(r)?, byte(g)?, byte(b)?))
+ }
+ 
+-pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Result<String, RpcError> {
++fn send_viewport_input(input: &[u8], pasting: &mut bool, mut send: impl FnMut(u8, &[u8])) {
++    let (mut from, mut at) = (0, 0);
++    while let Some(next) = input[at..].iter().position(|b| *b == 0x1b) {
++        at += next;
++        let rest = &input[at..];
++        if *pasting {
++            if rest.starts_with(b"\x1b[201~") {
++                *pasting = false;
++            }
++        } else if rest.starts_with(b"\x1b[200~") {
++            *pasting = true;
++        } else if let Some(report) = rest.strip_prefix(b"\x1b[<")
++            && let Some(end) = report.iter().position(|b| !b.is_ascii_digit() && *b != b';')
++            && matches!(report[end], b'M' | b'm')
++            && let Some(button) = std::str::from_utf8(&report[..end]).ok()
++                .and_then(|fields| fields.split_once(';'))
++                .and_then(|(button, _)| button.parse::<u8>().ok())
++        {
++            if from < at {
++                send(wire::DATA, &input[from..at]);
++            }
++            let lines: i32 = match (button & !28, report[end]) {
++                (64, b'M') => 3,
++                (65, b'M') => -3,
++                _ => 0,
++            };
++            if lines != 0 {
++                send(wire::SCROLL, &lines.to_le_bytes());
++            }
++            from = at + 3 + end + 1;
++            at = from;
++            continue;
++        }
++        at += 1;
++    }
++    if from < input.len() {
++        send(wire::DATA, &input[from..]);
++    }
++}
++
++pub fn run(
++    paths: &Paths,
++    terminal: &str,
++    observe: bool,
++    keep_source_size: bool,
++    history: usize,
++) -> Result<String, RpcError> {
+     use std::io::IsTerminal;
+     let detach_key = crate::config::load(&paths.config)?.detach_key()?;
+     let tty = std::io::stdin().is_terminal();
+@@ -199,7 +245,19 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
+     (&stream)
+         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n")
+         .map_err(lost)?;
+-    reader.read_line(&mut String::new()).map_err(lost)?;
++    let mut hello = String::new();
++    reader.read_line(&mut hello).map_err(lost)?;
++    if keep_source_size {
++        let reply: Value = serde_json::from_str(&hello).map_err(|err| RpcError::internal(err.to_string()))?;
++        let supported = reply["result"]["features"]
++            .as_array()
++            .is_some_and(|features| features.iter().any(|f| f == wire::VIEWPORT_FEATURE));
++        if !supported {
++            return Err(RpcError::new(
++                "unsupported", "core does not support --keep-source-size", "update the running core",
++            ));
++        }
++    }
+     let writer = Arc::new(Mutex::new(stream));
+     let send = {
+         let writer = writer.clone();
+@@ -210,7 +268,8 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
+ 
+     let (cols, rows) = window_size();
+     let caller = crate::client::terminal_id();
+-    let params = json!({"terminal": terminal, "observe": observe, "history": history, "cols": cols, "rows": rows, "display": facts, "caller": caller});
++    let params = json!({"terminal": terminal, "observe": observe, "keep_source_size": keep_source_size,
++        "history": history, "cols": cols, "rows": rows, "display": facts, "caller": caller});
+     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.attach", "params": params});
+     send(0, wire::DATA, req.to_string().as_bytes());
+     let mut early_frames = Vec::new();
+@@ -259,6 +318,7 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
+     let mut detached = !tty; // a piped observer ends when its input does
+     let mut asking: Option<Instant> = None;
+     let mut sent = facts.clone();
++    let mut pasting = false;
+     let (mut pending, mut carry) = (early, Vec::new());
+     while !done.load(Ordering::SeqCst) {
+         // A sequence cut off at the end of a read waits for its rest; nothing
+@@ -308,7 +368,11 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
+             }
+         }
+         if !observe && !input.is_empty() {
+-            send(channel, wire::DATA, &input);
++            if keep_source_size {
++                send_viewport_input(&input, &mut pasting, |kind, payload| send(channel, kind, payload));
++            } else {
++                send(channel, wire::DATA, &input);
++            }
+         }
+         if detach.is_some() {
+             detached = true;
+diff --git a/crates/herdr-core/src/cli.rs b/crates/herdr-core/src/cli.rs
+index 87a9e7bf072db1595ddf80621bcc7cec4e22b965..a207cf4d698a2d4419ab7f5968fcd6174827efac 100644
+--- a/crates/herdr-core/src/cli.rs
++++ b/crates/herdr-core/src/cli.rs
+@@ -309,7 +309,7 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
+     } else {
+         chosen
+     };
+-    eprintln!("{}", crate::attach::run(paths, &address, false, 0)?);
++    eprintln!("{}", crate::attach::run(paths, &address, false, false, 0)?);
+     Ok(None)
+ }
+ 
+@@ -339,7 +339,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
+             return Ok(None);
+         }
+         Cmd::Attach(p) => {
+-            let message = crate::attach::run(&paths, &pick(p.terminal)?, p.observe, p.history)?;
++            let message = crate::attach::run(&paths, &pick(p.terminal)?, p.observe, p.keep_source_size, p.history)?;
+             eprintln!("{message}");
+             return Ok(None);
+         }
+diff --git a/crates/herdr-core/src/remote/viewers.rs b/crates/herdr-core/src/remote/viewers.rs
+index 35cc84f337a5906c713083b5e943894d89627e01..67783b3d9efe0f323e8cda38b7117f2fe322cd12 100644
+--- a/crates/herdr-core/src/remote/viewers.rs
++++ b/crates/herdr-core/src/remote/viewers.rs
+@@ -41,7 +41,10 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
+         negotiate_resize(&line, &mut params);
+         let deadline = deadline_for(&core, "terminal.attach", &params);
+         let sink = ((r.conn.clone(), here), r.params["resize_notifications"] == true);
+-        let reply = line.call_into(&m.name, "terminal.attach", params, Some(sink), deadline).await;
++        let reply = match require_source_size(&line, &params) {
++            Ok(()) => line.call_into(&m.name, "terminal.attach", params, Some(sink), deadline).await,
++            Err(error) => Err(error),
++        };
+         let lost_resize = matches!(&reply, Err(e) if e.message == RESIZE_LOST);
+         let mut st = core.lock();
+         // Gone meanwhile (the viewer detached): nothing to resume.
+@@ -68,7 +71,7 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
+                     && st.relayed.values().any(|v| {
+                         Arc::ptr_eq(&v.line, &line)
+                             && v.terminal == terminal
+-                            && v.params["observe"] != true
++                            && controls_size(&v.params)
+                             && v.active_at > current.active_at
+                     });
+                 let terminal = terminal.to_owned();
+@@ -80,7 +83,8 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
+                     current.params["cols"] != r.params["cols"] || current.params["rows"] != r.params["rows"];
+                 // A resize also claims size control. Replay only missed activity,
+                 // and leave a newer viewer on the same terminal in control.
+-                if !newer && (missed || current.size_pending) {
++                let resize_viewport = current.params["keep_source_size"] == true && current.size_pending;
++                if resize_viewport || (controls_size(&current.params) && !newer && (missed || current.size_pending)) {
+                     resend_size(current);
+                     current.size_pending = false;
+                 }
+@@ -130,10 +134,24 @@ pub(super) fn negotiate_resize(line: &Line, params: &mut Value) {
+     }
+ }
+ 
++fn controls_size(params: &Value) -> bool {
++    params["observe"] != true && params["keep_source_size"] != true
++}
++
++fn require_source_size(line: &Line, params: &Value) -> Result<(), RpcError> {
++    if params["keep_source_size"] == true && !line.features.iter().any(|f| f == wire::VIEWPORT_FEATURE) {
++        return Err(RpcError::new(
++            "unsupported", "remote core does not support --keep-source-size", "update the remote core",
++        ));
++    }
++    Ok(())
++}
++
+ /// Opens a viewer here on a terminal there: the stream channel there is
+ /// relayed to a new channel on this connection, both ways.
+ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Value) -> Result<Value, RpcError> {
+     let line = line(core, m).await?;
++    require_source_size(&line, &params)?;
+     negotiate_resize(&line, &mut params);
+     let here = conn.new_channel();
+     conn.with(|out| out.open_paused(here));
+@@ -182,7 +200,7 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
+     let mut st = core.lock();
+     let Some(r) = st.relayed.get_mut(&(conn_key(conn), here)) else { return false };
+     let resize = kind == wire::RESIZE && payload.len() == 4;
+-    if r.params["observe"] != true
++    if controls_size(&r.params)
+         && (kind == wire::DATA || resize || (kind == wire::FOCUS && payload.first() == Some(&1)))
+     {
+         r.active_at = Instant::now();
+diff --git a/crates/herdr-core/src/runtime/tests.rs b/crates/herdr-core/src/runtime/tests.rs
+index 92d342cb1a2679d7ff1306fa6d5e78d2ed68c69f..0703d7e838f0ed2840d6e2c8c2bb1b8a0329c679 100644
+--- a/crates/herdr-core/src/runtime/tests.rs
++++ b/crates/herdr-core/src/runtime/tests.rs
+@@ -38,6 +38,7 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
+             id,
+             AttachRequest {
+                 observe: false,
++                keep_source_size: false,
+                 resize_notifications: false,
+                 history: 0,
+                 size: (80, 24),
+@@ -158,6 +159,7 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
+             id,
+             AttachRequest {
+                 observe: false,
++                keep_source_size: false,
+                 resize_notifications: false,
+                 history: 0,
+                 size: (80, 24),
+@@ -241,6 +243,7 @@ async fn keys_pressed_during_a_paste_follow_its_submit() {
+             id,
+             AttachRequest {
+                 observe: false,
++                keep_source_size: false,
+                 resize_notifications: false,
+                 history: 0,
+                 size: (80, 24),
+diff --git a/crates/herdr-core/src/server.rs b/crates/herdr-core/src/server.rs
+index 3505629c7c913ee47825ff3ff2788fd0b273830b..41b6ef360481ada60b17189fad27d504bcd070b2 100644
+--- a/crates/herdr-core/src/server.rs
++++ b/crates/herdr-core/src/server.rs
+@@ -432,6 +432,9 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
+             (ch, wire::RESIZE) if payload.len() == 4 => {
+                 core.viewer_resize(conn, ch, u16_at(&payload, 0), u16_at(&payload, 2))
+             }
++            (ch, wire::SCROLL) if payload.len() == 4 => {
++                core.viewer_scroll(conn, ch, i32::from_le_bytes(payload.try_into().unwrap()));
++            }
+             (ch, wire::FOCUS) => core.viewer_focus(conn, ch, payload.first() == Some(&1)),
+             (ch, wire::FACTS) => {
+                 if let Ok(display) = serde_json::from_slice(&payload) {
+diff --git a/crates/herdr-core/src/stitch.rs b/crates/herdr-core/src/stitch.rs
+index f24d462c2c3740c6d99cb65cad0dc0c3b46e6c19..7083a3fecb198b42ec4a1c6ea51b95cf1181d7cf 100644
+--- a/crates/herdr-core/src/stitch.rs
++++ b/crates/herdr-core/src/stitch.rs
+@@ -207,14 +207,7 @@ impl Core {
+             link.input(id, &held);
+         }
+         if st.screens.contains_key(&id) {
+-            let paint = crate::viewers::first_paint(&st, id, 0);
+-            let recovering = st.screens[&id].continuation().is_none();
+-            for v in st.viewers.get_mut(&id).into_iter().flatten() {
+-                v.recovering = recovering;
+-                v.conn.with(|out| {
+-                    out.data(v.channel, &paint);
+-                });
+-            }
++            self.repaint_viewers(&mut st, id);
+         }
+         let capture = result?;
+         let answer = capture.answer(lines);
+diff --git a/crates/herdr-core/src/viewers.rs b/crates/herdr-core/src/viewers.rs
+index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b780b5d287 100644
+--- a/crates/herdr-core/src/viewers.rs
++++ b/crates/herdr-core/src/viewers.rs
+@@ -6,7 +6,7 @@ use crate::relay::image_answer_wait;
+ use crate::rpc::RpcError;
+ use crate::runtime::{Core, State};
+ use crate::wire::Conn;
+-use ghostty_vt::Rgb;
++use ghostty_vt::{Rgb, Viewport};
+ use schemars::JsonSchema;
+ use serde::{Deserialize, Serialize};
+ use std::sync::Arc;
+@@ -32,7 +32,9 @@ pub struct Viewer {
+     pub conn: Arc<Conn>,
+     pub channel: u32,
+     pub observe: bool,
++    viewport: Option<Viewport>,
+     resize_notifications: bool,
++    focused: bool,
+     repaint_pending: bool,
+     size: (u16, u16),
+     /// None: not active since it came back after a dropped line.
+@@ -43,6 +45,17 @@ pub struct Viewer {
+     answers: crate::relay::Answers,
+ }
+ 
++impl Viewer {
++    fn owns_size(&self) -> bool {
++        !self.observe && self.viewport.is_none()
++    }
++
++    fn request_repaint(&mut self) {
++        self.repaint_pending = true;
++        self.conn.wake.notify_one();
++    }
++}
++
+ impl Display {
+     /// Answer the program's color and cell-size queries with these facts.
+     pub(crate) fn apply(&self, screen: &mut ghostty_vt::Terminal) {
+@@ -58,6 +71,7 @@ fn rgb(hex: &Option<String>) -> Option<Rgb> {
+ 
+ pub struct AttachRequest {
+     pub observe: bool,
++    pub keep_source_size: bool,
+     pub resize_notifications: bool,
+     pub history: usize,
+     pub size: (u16, u16),
+@@ -80,12 +94,18 @@ impl Core {
+             ));
+         }
+         let channel = conn.new_channel();
+-        let recovering = st.screens[&id].continuation().is_none();
++        let recovering = !req.keep_source_size && st.screens[&id].continuation().is_none();
++        let mut viewport = req.keep_source_size.then(|| Viewport::new(req.history));
++        let viewport_paint = viewport
++            .as_mut()
++            .map(|view| paint_state(&st.reg.terminals[&id], view.paint(&st.screens[&id], req.size)));
+         st.viewers.entry(id).or_default().push(Viewer {
+             conn: conn.clone(),
+             channel,
+             observe: req.observe,
++            viewport,
+             resize_notifications: req.observe && req.resize_notifications,
++            focused: false,
+             repaint_pending: false,
+             size: req.size,
+             active_at: (!req.resumed).then(Instant::now),
+@@ -93,11 +113,10 @@ impl Core {
+             recovering,
+             answers: Default::default(),
+         });
+-        if !req.observe {
++        if !req.observe && !req.keep_source_size {
+             self.apply_size(&mut st, id);
+         }
+-        let paint = first_paint(&st, id, req.history);
+-        st.viewers.get_mut(&id).unwrap().last_mut().unwrap().repaint_pending = false;
++        let paint = viewport_paint.unwrap_or_else(|| first_paint(&st, id, req.history));
+         conn.with(|out| {
+             out.open_paused(channel);
+             if req.observe && req.resize_notifications {
+@@ -165,7 +184,7 @@ impl Core {
+         if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
+             watchers.retain(|w| w.send(out.clone()).is_ok());
+         }
+-        relay.expect_answers(viewers.get_mut(&id).into_iter().flatten().filter(|v| !v.observe).map(|v| &mut v.answers));
++        relay.expect_answers(viewers.get_mut(&id).into_iter().flatten().filter(|v| v.owns_size()).map(|v| &mut v.answers));
+         let (replies, wait) = relay.take_replies(screen, answering(viewers.get(&id)));
+         let replies = ordered_replies(gates.entry(id).or_default(), &replies);
+         if let Some(link) = holder {
+@@ -186,12 +205,16 @@ impl Core {
+             self.save(st);
+         }
+         let recovered = recovered.map(|(at, paint)| {
+-            let mut paint = paint_state(st, id, paint);
++            let mut paint = paint_state(&st.reg.terminals[&id], paint);
+             paint.extend_from_slice(&out[at..]);
+             paint
+         });
+         let mut behind = Vec::new();
+         for (index, v) in st.viewers.get_mut(&id).into_iter().flatten().enumerate().filter(|_| !scrolling) {
++            if v.viewport.is_some() {
++                v.request_repaint();
++                continue;
++            }
+             if v.repaint_pending {
+                 continue;
+             }
+@@ -290,8 +313,10 @@ impl Core {
+         if v.observe {
+             return None;
+         }
+-        v.active_at = Some(Instant::now());
+-        self.apply_size(st, id);
++        if v.owns_size() {
++            v.active_at = Some(Instant::now());
++            self.apply_size(st, id);
++        }
+         Some(id)
+     }
+ 
+@@ -303,7 +328,11 @@ impl Core {
+             self.touch(&mut st, conn, channel, |_| {})
+         };
+         if let Some(id) = id {
+-            let answered = Self::viewer(&mut st, conn, channel).unwrap().1.answers.feed(bytes);
++            let v = Self::viewer(&mut st, conn, channel).unwrap().1;
++            if !automatic && !bytes.is_empty() && v.viewport.as_mut().is_some_and(Viewport::follow) {
++                v.request_repaint();
++            }
++            let answered = v.answers.feed(bytes);
+             let mut now = Vec::new();
+             let mut from = 0;
+             // Insert at the complete answer, before any trailing unfinished APC.
+@@ -323,7 +352,23 @@ impl Core {
+ 
+     pub fn viewer_resize(&self, conn: &Arc<Conn>, channel: u32, cols: u16, rows: u16) {
+         let mut st = self.lock();
+-        self.touch(&mut st, conn, channel, |v| v.size = (cols, rows));
++        self.touch(&mut st, conn, channel, |v| {
++            if v.size != (cols, rows) {
++                v.size = (cols, rows);
++                if v.viewport.is_some() {
++                    v.request_repaint();
++                }
++            }
++        });
++    }
++
++    pub fn viewer_scroll(&self, conn: &Arc<Conn>, channel: u32, lines: i32) {
++        let mut st = self.lock();
++        if let Some((_, v)) = Self::viewer(&mut st, conn, channel)
++            && v.viewport.as_mut().is_some_and(|view| view.scroll(lines))
++        {
++            v.request_repaint();
++        }
+     }
+ 
+     pub fn viewer_facts(&self, conn: &Arc<Conn>, channel: u32, display: Display) {
+@@ -335,7 +380,7 @@ impl Core {
+         v.display.cell = display.cell.or(v.display.cell);
+         let display = st.viewers[&id]
+             .iter()
+-            .filter(|v| !v.observe)
++            .filter(|v| v.owns_size())
+             .max_by_key(|v| v.active_at)
+             .filter(|v| Arc::ptr_eq(&v.conn, conn) && v.channel == channel)
+             .map(|v| v.display.clone());
+@@ -348,12 +393,20 @@ impl Core {
+     pub fn viewer_focus(&self, conn: &Arc<Conn>, channel: u32, focused: bool) {
+         let mut st = self.lock();
+         let id = if focused {
+-            self.touch(&mut st, conn, channel, |_| {})
++            self.touch(&mut st, conn, channel, |v| v.focused = !v.observe)
+         } else {
+-            Self::viewer(&mut st, conn, channel).filter(|(_, v)| !v.observe).map(|(id, _)| id)
++            Self::viewer(&mut st, conn, channel).filter(|(_, v)| !v.observe).map(|(id, v)| {
++                v.focused = false;
++                id
++            })
+         };
+-        if let Some(id) = id
+-            && st.screens.get(&id).is_some_and(|s| s.dec_mode(1004))
++        if let Some(id) = id {
++            Self::report_focus(&st, id, focused);
++        }
++    }
++
++    fn report_focus(st: &State, id: u32, focused: bool) {
++        if st.screens.get(&id).is_some_and(|s| s.dec_mode(1004))
+             && let Some(link) = st.link(id)
+         {
+             link.input(id, if focused { b"\x1b[I" } else { b"\x1b[O" });
+@@ -366,26 +419,33 @@ impl Core {
+         self.unsubscribe(&mut st, conn, channel);
+         let mut touched = Vec::new();
+         for (id, vs) in st.viewers.iter_mut() {
+-            let mut typing_left = false;
++            let mut owner_left = false;
++            let mut focus_left = false;
+             vs.retain(|v| {
+                 let leaves = Arc::ptr_eq(&v.conn, conn) && channel.is_none_or(|c| c == v.channel);
+-                typing_left |= leaves && !v.observe;
++                owner_left |= leaves && v.owns_size();
++                focus_left |= leaves && v.focused;
+                 !leaves
+             });
+-            if typing_left {
+-                touched.push(*id);
++            let lost_focus = focus_left && !vs.iter().any(|v| v.focused);
++            if owner_left || lost_focus {
++                touched.push((*id, owner_left, lost_focus));
+             }
+         }
+         st.viewers.retain(|_, vs| !vs.is_empty());
+-        for id in touched {
+-            self.apply_size(&mut st, id);
++        for (id, owner_left, lost_focus) in touched {
++            if lost_focus {
++                Self::report_focus(&st, id, false);
++            }
++            if owner_left {
++                self.apply_size(&mut st, id);
++            }
+         }
+     }
+ 
+-    /// The most recently active typing viewer sets size and display facts;
+-    /// with none, the terminal runs headless.
++    /// The most recently active viewer eligible to set size supplies dimensions and display facts.
+     fn apply_size(&self, st: &mut State, id: u32) {
+-        let leader = st.viewers.get(&id).and_then(|vs| vs.iter().filter(|v| !v.observe).max_by_key(|v| v.active_at));
++        let leader = st.viewers.get(&id).and_then(|vs| vs.iter().filter(|v| v.owns_size()).max_by_key(|v| v.active_at));
+         let (cols, rows) = leader.map_or_else(|| self.headless(), |v| v.size);
+         let display = leader.map(|v| v.display.clone());
+         if !st.screens.contains_key(&id) {
+@@ -403,9 +463,13 @@ impl Core {
+             link.send(&proto::json_frame(proto::RESIZE, id, &proto::Size { cols, rows }));
+         }
+         let size = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
+-        for v in st.viewers.get_mut(&id).into_iter().flatten().filter(|v| v.resize_notifications) {
+-            v.repaint_pending = true;
+-            v.conn.with(|out| out.resize(v.channel, &size));
++        for v in st.viewers.get_mut(&id).into_iter().flatten() {
++            if v.viewport.is_some() {
++                v.request_repaint();
++            } else if v.resize_notifications {
++                v.repaint_pending = true;
++                v.conn.with(|out| out.resize(v.channel, &size));
++            }
+         }
+         self.save_soon();
+         self.emit(st, "size", id, serde_json::json!({"cols": cols, "rows": rows}));
+@@ -416,26 +480,56 @@ impl Core {
+         let mut st = self.lock();
+         let ids: Vec<u32> = st.viewers.keys().copied().collect();
+         for id in ids {
+-            self.queue_resize_paints(&mut st, id, Some(conn));
++            if !st.stitching.contains(&id) {
++                self.queue_resize_paints(&mut st, id, Some(conn));
++            }
++        }
++    }
++
++    pub(crate) fn repaint_viewers(&self, st: &mut State, id: u32) {
++        let Some(viewers) = st.viewers.get(&id) else { return };
++        let paint = viewers.iter().any(|v| v.viewport.is_none()).then(|| first_paint(st, id, 0));
++        let recovering = st.screens[&id].continuation().is_none();
++        for v in st.viewers.get_mut(&id).into_iter().flatten() {
++            if v.viewport.is_some() {
++                v.request_repaint();
++            } else if let Some(paint) = &paint {
++                v.recovering = recovering;
++                v.conn.with(|out| {
++                    out.data(v.channel, paint);
++                });
++            }
+         }
+     }
+ 
+     /// On exit there will be no later writer pass over this screen.
+     pub(crate) fn queue_resize_paints(&self, st: &mut State, id: u32, conn: Option<&Arc<Conn>>) {
+         let ready = |v: &Viewer| {
+-            v.repaint_pending && conn.is_none_or(|conn| Arc::ptr_eq(&v.conn, conn) && conn.outbox().can_send(v.channel))
++            v.repaint_pending && conn.is_none_or(|conn| {
++                if !Arc::ptr_eq(&v.conn, conn) {
++                    return false;
++                }
++                let out = conn.outbox();
++                out.can_send(v.channel) && (v.viewport.is_none() || out.queued(v.channel) == 0)
++            })
+         };
+-        if !st.viewers.get(&id).into_iter().flatten().any(ready) {
+-            return;
+-        }
+-        let paint = first_paint(st, id, 0);
+-        let recovering = st.screens[&id].continuation().is_none();
+-        for v in st.viewers.get_mut(&id).into_iter().flatten().filter(|v| ready(v)) {
+-            v.conn.with(|out| {
+-                out.data(v.channel, &paint);
+-            });
++        let paint = st.viewers.get(&id).into_iter().flatten()
++            .any(|v| v.viewport.is_none() && ready(v)).then(|| first_paint(st, id, 0));
++        let State { screens, viewers, reg, .. } = st;
++        for v in viewers.get_mut(&id).into_iter().flatten().filter(|v| ready(v)) {
++            let screen = &screens[&id];
++            if let Some(view) = &mut v.viewport {
++                let paint = paint_state(&reg.terminals[&id], view.paint(screen, v.size));
++                v.conn.with(|out| {
++                    out.data(v.channel, &paint);
++                });
++            } else if let Some(paint) = &paint {
++                v.conn.with(|out| {
++                    out.data(v.channel, paint);
++                });
++                v.recovering = screen.continuation().is_none();
++            }
+             v.repaint_pending = false;
+-            v.recovering = recovering;
+         }
+     }
+ 
+@@ -475,7 +569,7 @@ fn ordered_replies(gate: &mut crate::input::Gate, replies: &[u8]) -> Vec<u8> {
+ 
+ /// Whether a viewer could answer an image: observers' replies never reach the program.
+ fn answering(viewers: Option<&Vec<Viewer>>) -> bool {
+-    viewers.is_some_and(|vs| vs.iter().any(|v| !v.observe))
++    viewers.is_some_and(|vs| vs.iter().any(Viewer::owns_size))
+ }
+ 
+ /// The screen, then the latest 7501 report of every record and whether the
+@@ -486,18 +580,17 @@ pub(crate) fn first_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
+     #[cfg(test)]
+     tests::PAINTS.with(|n| n.set(n.get() + 1));
+     let screen = &st.screens[&id];
+-    let mut paint = paint_state(st, id, screen.paint(history));
++    let mut paint = paint_state(&st.reg.terminals[&id], screen.paint(history));
+     if let Some(continuation) = screen.continuation() {
+         paint.extend(continuation);
+     }
+     paint
+ }
+ 
+-fn paint_state(st: &State, id: u32, screen: Vec<u8>) -> Vec<u8> {
++fn paint_state(t: &crate::terminals::Terminal, screen: Vec<u8>) -> Vec<u8> {
+     // A backlog may have ended in any parser state, not at an escape boundary.
+     let mut paint = vec![0x18];
+     paint.extend(screen);
+-    let t = &st.reg.terminals[&id];
+     paint.extend(if t.win32_input { b"\x1b[?9001h" } else { b"\x1b[?9001l" });
+     let root = t.status.iter().map(|s| ("", s));
+     for (rid, status) in root.chain(t.records.iter().map(|(k, s)| (k.as_str(), s))) {
+diff --git a/crates/herdr-core/src/viewers/tests.rs b/crates/herdr-core/src/viewers/tests.rs
+index 46c09771960a0c6f4709b8955bf36a6c1a5d2d42..0d0c15fa5180064e7685a27e80676bb09c5cabf7 100644
+--- a/crates/herdr-core/src/viewers/tests.rs
++++ b/crates/herdr-core/src/viewers/tests.rs
+@@ -32,6 +32,7 @@ fn resize_drags_serialize_nothing_without_observers_and_only_latest_when_stalled
+     let leader = Arc::new(Conn::default());
+     let request = |observe, resize_notifications| AttachRequest {
+         observe,
++        keep_source_size: false,
+         resize_notifications,
+         history: 0,
+         size: (80, 24),
+diff --git a/crates/herdr-core/src/wire.rs b/crates/herdr-core/src/wire.rs
+index ae392f41067b7b7d8abed682cc3f9c9fdb8ff2ba..edd4b258dc49d69decbf43fe4f59e94b9f00f015 100644
+--- a/crates/herdr-core/src/wire.rs
++++ b/crates/herdr-core/src/wire.rs
+@@ -21,6 +21,9 @@ pub const FOCUS: u8 = 4;
+ pub const FACTS: u8 = 5;
+ /// Viewer → core: terminal-generated replies, not human activity.
+ pub const AUTOMATIC_INPUT: u8 = 6;
++/// Viewer → core: i32 LE，镜像历史向上移动的行数。
++pub const SCROLL: u8 = 7;
++pub const VIEWPORT_FEATURE: &str = "keep_source_size_viewport";
+ 
+ /// Credit a stream starts with before the viewer acknowledges anything.
+ pub const WINDOW: usize = 256 * 1024;
+diff --git a/docs/commands.md b/docs/commands.md
+index 71c3770d6a1f32df6042e4f4e9e7a0166d314d67..79aaacf1fd5e0ef886f8a7da2520101540ac1747 100644
+--- a/docs/commands.md
++++ b/docs/commands.md
+@@ -84,6 +84,7 @@ Arguments:
+ Options:
+       --json               JSON output even in a terminal
+       --observe            Watch only: never type or resize
++      --keep-source-size   Type and scroll in a separate viewport while the source viewer controls terminal dimensions
+       --history <HISTORY>  Scrollback lines to show first (main screen only) [default: 0]
+   -h, --help               Print help
+ ```
+diff --git a/schema/hc.openrpc.json b/schema/hc.openrpc.json
+index a670005d2d90a52dbc9d47181a9a8c3406b4b8ab..a94ebb35fda122ff2dfa9ad9a9dfadc4df5c8f64 100644
+--- a/schema/hc.openrpc.json
++++ b/schema/hc.openrpc.json
+@@ -8,7 +8,7 @@
+             "type": "boolean"
+           },
+           "channel": {
+-            "description": "Stream channel: first paint, then live bytes. Send keys as DATA on it;\nRESIZE, FOCUS, FACTS, CREDIT and CLOSE frames control it.",
++            "description": "Stream channel for terminal output. Send keys as DATA and use RESIZE,\nFOCUS, FACTS, CREDIT and CLOSE to control the stream. With keep_source_size,\nSCROLL moves through the viewer's history.",
+             "format": "uint32",
+             "minimum": 0,
+             "type": "integer"
+@@ -2503,6 +2503,16 @@
+             "type": "integer"
+           }
+         },
++        {
++          "description": "Type and scroll in a separate viewport while the source viewer controls terminal dimensions.",
++          "name": "keep_source_size",
++          "required": false,
++          "schema": {
++            "default": false,
++            "description": "Type and scroll in a separate viewport while the source viewer controls terminal dimensions.",
++            "type": "boolean"
++          }
++        },
+         {
+           "description": "Watch only: never type or resize.",
+           "name": "observe",

@@ -1,0 +1,187 @@
+diff --git a/src/terminal.rs b/src/terminal.rs
+index 31446ec4bac84308a3e59a2a9616ff7e554085c8..466df60f4c5336adb1187c876e3a8d2363bafbae 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -169,6 +169,7 @@ pub struct TerminalView {
+     link: Option<LinkTarget>,
+     /// Right-clicks go to the program when it takes the mouse (Shift: the menu).
+     pub right_click_to_program: bool,
++    pub mirror_mouse: bool,
+     /// Files on their way to this terminal's machine for over a second: what
+     /// the pane says meanwhile, by send.
+     sending: Vec<(u64, &'static str)>,
+@@ -321,6 +322,7 @@ impl TerminalView {
+             link_handlers: Rc::default(),
+             link: None,
+             right_click_to_program: false,
++            mirror_mouse: false,
+             sending: Vec::new(),
+             grid: Rc::new(RefCell::new(Grid {
+                 vt: Vt::new(size_hint.0.max(2), size_hint.1.max(1)),
+@@ -556,6 +558,9 @@ impl TerminalView {
+     pub fn detach(&self) {
+         let g = self.grid.borrow();
+         if let Some(ch) = g.channel {
++            if self.was_focused {
++                g.core.focus(ch, false);
++            }
+             g.core.detach(ch);
+         }
+     }
+@@ -565,6 +570,7 @@ impl TerminalView {
+         let mut open = true;
+         let title = {
+             let mut g = self.grid.borrow_mut();
++            let focus_reporting = self.was_focused && g.vt.focus_reporting();
+             for item in batch {
+                 match item {
+                     Stream::Data(bytes) => {
+@@ -600,6 +606,12 @@ impl TerminalView {
+                     }
+                 }
+             }
++            // 焦点先于终端启用上报时，启用后补发当前焦点。
++            if self.was_focused && !focus_reporting && g.vt.focus_reporting()
++                && let Some(ch) = g.channel
++            {
++                g.core.focus(ch, true);
++            }
+             g.vt.take_title()
+         };
+         if let Some(title) = title {
+@@ -1108,19 +1120,23 @@ impl TerminalView {
+         }
+     }
+ 
+-    /// The program tracks the mouse and Shift isn't held (Shift keeps the mouse Herdr's).
+-    fn takes_mouse(&self, mods: Modifiers) -> bool {
+-        self.grid.borrow().vt.mouse_tracking() && !mods.shift
++    fn takes_right_click(&self, mods: Modifiers) -> bool {
++        let g = self.grid.borrow();
++        self.right_click_to_program && !mods.shift && g.vt.mouse_tracking()
++            && (!self.mirror_mouse || g.vt.mouse_drag_reporting())
+     }
+ 
+-    /// Sends a mouse event to a program that tracks the mouse. Returns whether it did
+-    /// (shift keeps the mouse for Herdr: selecting, the menu).
++    /// 转发程序接收的鼠标事件，镜像窗格保留 App 的文本选择。
+     fn mouse(&mut self, action: GhosttyMouseAction, button: Option<MouseButton>, pos: Point<Pixels>, mods: Modifiers) -> bool {
++        if self.mirror_mouse && button != Some(MouseButton::Right) {
++            return false;
++        }
+         let mut g = self.grid.borrow_mut();
+         if !track_mouse_button(&mut g.buttons_down, action, button) {
+             return false;
+         }
+-        if !g.vt.mouse_tracking() || mods.shift {
++        let mirror_release = self.mirror_mouse && action == GHOSTTY_MOUSE_ACTION_RELEASE;
++        if !g.vt.mouse_tracking() || (mods.shift && !mirror_release) || (self.mirror_mouse && !g.vt.mouse_drag_reporting()) {
+             return false;
+         }
+         let b = button.map(|b| match b {
+@@ -2467,7 +2483,7 @@ impl Render for TerminalView {
+         // attention to the terminal itself. Keep core focus/cursor state, while
+         // only installing the terminal's IME handler when its own focus handle
+         // owns keyboard input.
+-        let focused = terminal_focused || search_focused;
++        let focused = (terminal_focused || search_focused) && window.is_window_active();
+         if focused != self.was_focused {
+             self.was_focused = focused;
+             let g = self.grid.borrow();
+@@ -2594,7 +2610,7 @@ impl Render for TerminalView {
+             // sends right-clicks to its program.
+             .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                 cx.stop_propagation();
+-                if this.right_click_to_program && this.takes_mouse(ev.modifiers) {
++                if this.takes_right_click(ev.modifiers) {
+                     this.mouse(GHOSTTY_MOUSE_ACTION_PRESS, Some(ev.button), ev.position, ev.modifiers);
+                 } else {
+                     cx.emit(TerminalEvent::ContextMenu(ev.position));
+diff --git a/src/vt.rs b/src/vt.rs
+index 28bf75668fb905b9ae268c882c9a75f7548d31c4..62c1e11c838be48ddbe32ba83ffb5ba03a476fbf 100644
+--- a/src/vt.rs
++++ b/src/vt.rs
+@@ -675,6 +675,8 @@ unsafe extern "C" fn on_title(_t: GhosttyTerminal, userdata: *mut c_void) {
+ const SYNC_OUTPUT: GhosttyMode = 2026;
+ /// On from the start, as in Ghostty: VS16 makes ✍️ two cells wide and in color.
+ const GRAPHEME_CLUSTER: GhosttyMode = 2027;
++const MOUSE_BUTTON_MOTION: GhosttyMode = 1002;
++const FOCUS_REPORTING: GhosttyMode = 1004;
+ const BRACKETED_PASTE: GhosttyMode = 2004;
+ const MAX_HOLD: Duration = Duration::from_millis(1000);
+ const SCROLLBACK_MAX_LINES: usize = 10_000;
+@@ -1442,10 +1444,18 @@ impl Vt {
+         cfg.value
+     }
+ 
++    pub fn focus_reporting(&self) -> bool {
++        self.mode(FOCUS_REPORTING)
++    }
++
+     pub fn mouse_tracking(&self) -> bool {
+         self.get_bool(GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING)
+     }
+ 
++    pub fn mouse_drag_reporting(&self) -> bool {
++        self.mode(MOUSE_BUTTON_MOTION)
++    }
++
+     pub fn alt_screen(&self) -> bool {
+         let mut screen: GhosttyTerminalScreen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+         unsafe { ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &mut screen as *mut _ as *mut c_void) };
+diff --git a/src/window.rs b/src/window.rs
+index 6372535271924fa7daba87feff9bb68afd7d1d23..745bff748af4a66c4782bb36f52fe9e9eed283dc 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -1924,8 +1924,7 @@ impl AppWindow {
+ 
+     /// How a terminal shows (`program` for mods): its agent, else what it runs.
+     fn program(&self, addr: &str) -> Value {
+-        let rec = self.live.get(addr).and_then(Value::as_object);
+-        program_of(rec.and_then(|r| r.get("report")).unwrap_or(&Value::Null), rec.and_then(running_argv))
++        self.live.get(addr).and_then(|r| r.get("program")).cloned().unwrap_or_else(|| crate::programs::of(None, &[]))
+     }
+ 
+     /// Tells mods what changed (they re-render only if something did).
+@@ -2290,11 +2289,14 @@ impl AppWindow {
+     /// What a terminal view takes from the core's facts: its folder, where right-clicks go.
+     fn tell_term(&self, view: &Entity<TerminalView>, addr: &str, cx: &mut Context<Self>) {
+         let cwd = self.cwds.get(addr).map(std::path::PathBuf::from);
+-        let to_program = self.live.get(addr).and_then(|r| r.pointer("/labels/herdr.right-click")).and_then(Value::as_str) == Some("program");
++        let labels = self.live.get(addr).and_then(|r| r.get("labels"));
++        let to_program = labels.and_then(|r| r.get("herdr.right-click")).and_then(Value::as_str) == Some("program");
++        let mirror_mouse = labels.and_then(|r| r.get("herdr.mouse")).and_then(Value::as_str) == Some("wheel");
+         view.update(cx, |v, _| {
+             v.cwd = cwd;
+             v.link_handlers = self.link_handlers.clone();
+             v.right_click_to_program = to_program;
++            v.mirror_mouse = mirror_mouse;
+         });
+     }
+ 
+@@ -2306,7 +2308,7 @@ impl AppWindow {
+             let report = obj.remove("status").unwrap_or(Value::Null);
+             let word = report.get("state").cloned().unwrap_or_else(|| if report.is_string() { report.clone() } else { Value::Null });
+             obj.insert("status".into(), word);
+-            obj.insert("program".into(), program_of(&report, running_argv(obj)));
++            obj.insert("program".into(), program_of(&report, obj));
+             obj.insert("report".into(), report);
+             // As the panes show it: a spinning title would change every listing.
+             if let Some(title) = obj.get("title").and_then(Value::as_str).map(|t| crate::terminal::shown_title(t).into_owned()) {
+@@ -5584,9 +5586,14 @@ fn adoptable(record: &Value, space: &str, tab: Option<&str>, machine: Option<&st
+         && labeled_tab == tab.map(|t| crate::mirror::local(t, machine))
+ }
+ 
+-fn program_of(report: &Value, argv: Option<&Value>) -> Value {
++fn program_of(report: &Value, record: &serde_json::Map<String, Value>) -> Value {
+     let app = report.get("app").and_then(Value::as_str);
+-    let argv: Vec<String> = argv.and_then(Value::as_array).into_iter().flatten().filter_map(|a| a.as_str().map(str::to_owned)).collect();
++    let labels = record.get("labels");
++    if let Some(labels) = labels.filter(|labels| labels.get("herdr.tui-source").is_some()) {
++        let source = labels.get("herdr.tui-program").and_then(Value::as_str).map(str::to_owned);
++        return crate::programs::of(app, source.as_slice());
++    }
++    let argv: Vec<String> = running_argv(record).and_then(Value::as_array).into_iter().flatten().filter_map(|a| a.as_str().map(str::to_owned)).collect();
+     crate::programs::of(app, &argv)
+ }
+ 

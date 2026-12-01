@@ -1,0 +1,11 @@
+{
+  "name": "herdr-bridge",
+  "version": "0.1.0",
+  "description": "Local terminal bridge for Herdr TUI and App",
+  "author": "barnuri",
+  "license": "MIT",
+  "type": "commonjs",
+  "engines": { "node": ">=22.0.0" },
+  "scripts": { "test": "node --test \"tests/*.test.js\"" },
+  "keywords": ["herdr", "herdr-plugin", "hc", "herdr-core", "terminal"]
+}

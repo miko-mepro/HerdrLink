@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "连接 TUI 终端",
+  "overlay": { "kind": "dialog", "width": 0.6, "height": 0.6 },
+  "palette": [
+    {
+      "title": "连接 TUI 终端",
+      "command": "mod.open",
+      "args": { "name": "herdr-tui" },
+      "words": "Herdr TUI attach terminal bridge"
+    }
+  ]
+}

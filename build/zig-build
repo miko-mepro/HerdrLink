@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Zig 包装器: cargo 构建脚本通过 $ZIG 调用它。
+# 需要环境变量 ZIG_REAL 指向 zig 可执行文件。
+set -eu
+zig=${ZIG_REAL:?设置 ZIG_REAL 指向 zig 可执行文件}
+if [ "${1:-}" = build ]; then
+  shift
+  exec "$zig" build -j"${BUILD_JOBS:-2}" "$@"
+fi
+exec "$zig" "$@"

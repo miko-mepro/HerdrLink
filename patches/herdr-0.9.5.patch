@@ -1,0 +1,1286 @@
+diff --git a/crates/ghostty-vt/src/bindings.rs b/crates/ghostty-vt/src/bindings.rs
+index 33443aca44c072c5b39721b904be962ca37f0f3f..6b545f15dfb05ea1cde0335d0d76e217aa27445b 100644
+--- a/crates/ghostty-vt/src/bindings.rs
++++ b/crates/ghostty-vt/src/bindings.rs
+@@ -3881,6 +3881,11 @@ unsafe extern "C" {
+         state: GhosttyRenderState,
+         terminal: GhosttyTerminal,
+     ) -> GhosttyResult;
++    pub fn ghostty_render_state_project(
++        state: GhosttyRenderState,
++        terminal: GhosttyTerminal,
++        offset: usize,
++    ) -> GhosttyResult;
+ }
+ unsafe extern "C" {
+     #[doc = " Begin an update of a render state instance from a terminal.\n\n Every begin must be completed with a ghostty_render_state_end_update call\n before the render state is read.\n\n This two-phase structure exists for callers that synchronize access to the\n terminal state (e.g. with a lock shared with an IO thread): only this\n function requires terminal access, so a caller can hold its lock for this\n call only and then call ghostty_render_state_end_update after releasing\n it. The end phase exclusively reads and writes memory owned by the render\n state, so it is safe to call while the terminal is being modified.\n\n Work that doesn't require terminal access may be deferred to the end phase\n to keep this call (and therefore lock hold time) as short as possible.\n Callers must treat the render state as incomplete until\n ghostty_render_state_end_update is called.\n\n This consumes terminal/screen dirty state in the same way as the internal\n render state update path.\n\n @param state The render state handle (NULL returns GHOSTTY_INVALID_VALUE)\n @param terminal The terminal handle to read from (NULL returns GHOSTTY_INVALID_VALUE)\n @return GHOSTTY_SUCCESS on success, GHOSTTY_INVALID_VALUE if `state` or\n `terminal` is NULL, GHOSTTY_OUT_OF_MEMORY if updating the state requires\n allocation and that allocation fails\n\n @ingroup render"]
+diff --git a/crates/ghostty-vt/src/lib.rs b/crates/ghostty-vt/src/lib.rs
+index 4bf36754b64e6082f05915d19e7ca3e2ec6c2be7..a7743f9d759dd26dc0b05eb92193d010899798c2 100644
+--- a/crates/ghostty-vt/src/lib.rs
++++ b/crates/ghostty-vt/src/lib.rs
+@@ -1757,6 +1757,10 @@ impl Terminal {
+         self.get_u16(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_Y)
+     }
+ 
++    pub fn cursor_visible(&self) -> Result<bool, Error> {
++        self.get_bool(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE)
++    }
++
+     pub fn effective_foreground_color(&self) -> Result<Option<RgbColor>, Error> {
+         self.get_optional_rgb_color(TERMINAL_DATA_COLOR_FOREGROUND)
+     }
+@@ -2900,6 +2904,11 @@ impl RenderState {
+         unsafe { ffi::ghostty_render_state_update(self.raw, terminal.raw()).into_result() }
+     }
+ 
++    pub fn project(&mut self, terminal: &Terminal, offset: usize) -> Result<(), Error> {
++        // SAFETY: both handles are valid for the duration of the call.
++        unsafe { ffi::ghostty_render_state_project(self.raw, terminal.raw(), offset).into_result() }
++    }
++
+     pub fn cols(&self) -> Result<u16, Error> {
+         self.get_u16(ffi::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_COLS)
+     }
+diff --git a/src/cli.rs b/src/cli.rs
+index 3dbdceafc9b2020c20519004c6a8d3bc6e1dfeeb..6878e31b4777fe44c106f4887166317d27a38fc8 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -42,7 +42,7 @@ mod workspace;
+ mod worktree;
+ 
+ const TERMINAL_SESSION_OBSERVE_USAGE: &str =
+-    "usage: herdr terminal session observe <target> [--cols N] [--rows N]";
++    "usage: herdr terminal session observe <target> [--live] [--cols N] [--rows N]";
+ const TERMINAL_SESSION_CONTROL_USAGE: &str =
+     "usage: herdr terminal session control <target> [--takeover] [--cols N] [--rows N]";
+ pub(crate) const AGENT_HELP_FOOTER: &str = concat!(
+@@ -592,7 +592,9 @@ fn terminal_session_observe(args: &[String]) -> std::io::Result<i32> {
+         Err(code) => return Ok(code),
+     };
+ 
+-    crate::client::run_terminal_session_observe(options.target, options.cols, options.rows)?;
++    crate::client::run_terminal_session_observe(
++        options.target, options.cols, options.rows, options.live,
++    )?;
+     Ok(0)
+ }
+ 
+@@ -601,6 +603,7 @@ struct TerminalSessionOptions {
+     cols: u16,
+     rows: u16,
+     takeover: bool,
++    live: bool,
+ }
+ 
+ fn parse_terminal_session_options(
+@@ -624,9 +627,14 @@ fn parse_terminal_session_options(
+     let mut cols = 120;
+     let mut rows = 40;
+     let mut takeover = false;
++    let mut live = false;
+     let mut i = 1;
+     while i < args.len() {
+         match args[i].as_str() {
++            "--live" if command == "observe" => {
++                live = true;
++                i += 1;
++            }
+             "--takeover" if allow_takeover => {
+                 takeover = true;
+                 i += 1;
+@@ -664,6 +672,7 @@ fn parse_terminal_session_options(
+         cols,
+         rows,
+         takeover,
++        live,
+     }))
+ }
+ 
+@@ -1037,7 +1046,7 @@ fn print_terminal_help() {
+     eprintln!("herdr terminal commands:");
+     eprintln!("  herdr terminal attach <terminal_id> [--takeover]");
+     eprintln!("  herdr terminal session control <target> [--takeover] [--cols N] [--rows N]");
+-    eprintln!("  herdr terminal session observe <target> [--cols N] [--rows N]");
++    eprintln!("  herdr terminal session observe <target> [--live] [--cols N] [--rows N]");
+     eprintln!("  herdr terminal title set <title>");
+     eprintln!("  herdr terminal title clear");
+     eprintln!("  detach from direct attach with ctrl+b q; send literal ctrl+b with ctrl+b ctrl+b");
+diff --git a/src/client/terminal_sessions.rs b/src/client/terminal_sessions.rs
+index 2cc7784b10aed5e62e8cefcccc28b7d710f94309..47b812358647a7b09f759818de64cb5759443b02 100644
+--- a/src/client/terminal_sessions.rs
++++ b/src/client/terminal_sessions.rs
+@@ -14,12 +14,25 @@ use crate::server::socket_paths::client_socket_path;
+ 
+ use super::{do_handshake, init_logging, write_to_server, ClientError, HandshakePixelCapabilities};
+ 
+-/// Runs a read-only terminal session observer and prints one JSON envelope per frame.
+-pub fn run_terminal_session_observe(target: String, cols: u16, rows: u16) -> io::Result<()> {
++/// 输出终端画面的 JSON 流，实时会话同时接收视口和右键事件。
++pub fn run_terminal_session_observe(
++    target: String,
++    cols: u16,
++    rows: u16,
++    live: bool,
++) -> io::Result<()> {
+     let mut stream =
+         connect_terminal_session_stream(target.clone(), cols, rows, "observing terminal session")?;
+-    write_to_server(&mut stream, &ClientMessage::ObserveTerminal { target })?;
+-    write_terminal_session_output(stream)
++    let message = if live {
++        ClientMessage::ObserveLiveTerminal { target }
++    } else {
++        ClientMessage::ObserveTerminal { target }
++    };
++    write_to_server(&mut stream, &message)?;
++    if live {
++        read_terminal_session_commands(stream.try_clone()?, true);
++    }
++    write_terminal_session_output(stream, live)
+ }
+ 
+ /// Runs a writable terminal session controller.
+@@ -40,8 +53,12 @@ pub fn run_terminal_session_control(
+         &ClientMessage::ControlTerminal { target, takeover },
+     )?;
+ 
+-    let mut write_stream = stream.try_clone()?;
+-    let _input_thread = std::thread::spawn(move || {
++    read_terminal_session_commands(stream.try_clone()?, false);
++    write_terminal_session_output(stream, false)
++}
++
++fn read_terminal_session_commands(mut stream: LocalStream, observe: bool) {
++    std::thread::spawn(move || {
+         let stdin = io::stdin();
+         for line in stdin.lock().lines() {
+             let Ok(line) = line else {
+@@ -52,8 +69,21 @@ pub fn run_terminal_session_control(
+             }
+             match terminal_control_command_from_json(&line) {
+                 Ok(message) => {
++                    let viewport_command = match &message {
++                        ClientMessage::Resize { .. }
++                        | ClientMessage::AttachScroll { .. }
++                        | ClientMessage::ClientShellFocus { .. }
++                        | ClientMessage::FollowObservedTerminal
++                        | ClientMessage::Detach => true,
++                        ClientMessage::AttachMouse { kind, .. } => kind.is_right_button(),
++                        _ => false,
++                    };
++                    if observe && !viewport_command {
++                        eprintln!("herdr: live terminal observe accepts viewport and right-button commands");
++                        continue;
++                    }
+                     let release = matches!(message, ClientMessage::Detach);
+-                    if write_to_server(&mut write_stream, &message).is_err() {
++                    if write_to_server(&mut stream, &message).is_err() {
+                         return;
+                     }
+                     if release {
+@@ -63,10 +93,8 @@ pub fn run_terminal_session_control(
+                 Err(err) => eprintln!("herdr: terminal session control input ignored: {err}"),
+             }
+         }
+-        let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
++        let _ = write_to_server(&mut stream, &ClientMessage::Detach);
+     });
+-
+-    write_terminal_session_output(stream)
+ }
+ 
+ fn connect_terminal_session_stream(
+@@ -123,13 +151,16 @@ fn connect_terminal_session_stream(
+     Ok(stream)
+ }
+ 
+-fn write_terminal_session_output(mut stream: LocalStream) -> io::Result<()> {
++fn write_terminal_session_output(
++    mut stream: LocalStream,
++    report_mouse_capture: bool,
++) -> io::Result<()> {
+     let mut stdout = io::stdout().lock();
+     loop {
+-        match protocol::read_message(&mut stream, MAX_GRAPHICS_FRAME_SIZE) {
++        let (line, closed) = match protocol::read_message(&mut stream, MAX_GRAPHICS_FRAME_SIZE) {
+             Ok(ServerMessage::Terminal(frame)) => {
+                 let encoded = base64::engine::general_purpose::STANDARD.encode(&frame.bytes);
+-                let line = serde_json::json!({
++                (serde_json::json!({
+                     "type": "terminal.frame",
+                     "seq": frame.seq,
+                     "encoding": "ansi",
+@@ -137,25 +168,23 @@ fn write_terminal_session_output(mut stream: LocalStream) -> io::Result<()> {
+                     "height": frame.height,
+                     "full": frame.full,
+                     "bytes": encoded,
+-                });
+-                serde_json::to_writer(&mut stdout, &line)?;
+-                stdout.write_all(b"\n")?;
+-                stdout.flush()?;
++                }), false)
++            }
++            Ok(ServerMessage::MouseCapture { enabled, .. }) if report_mouse_capture => {
++                (serde_json::json!({ "type": "terminal.mouse_capture", "enabled": enabled }), false)
+             }
+             Ok(ServerMessage::ServerShutdown { reason }) => {
+-                let line = serde_json::json!({
+-                    "type": "terminal.closed",
+-                    "reason": reason,
+-                });
+-                serde_json::to_writer(&mut stdout, &line)?;
+-                stdout.write_all(b"\n")?;
+-                stdout.flush()?;
+-                return Ok(());
++                (serde_json::json!({ "type": "terminal.closed", "reason": reason }), true)
+             }
+-            Ok(ServerMessage::Graphics { .. }) => {}
+-            Ok(_) => {}
++            Ok(_) => continue,
+             Err(protocol::FramingError::UnexpectedEof) => return Ok(()),
+             Err(err) => return Err(io::Error::other(err.to_string())),
++        };
++        serde_json::to_writer(&mut stdout, &line)?;
++        stdout.write_all(b"\n")?;
++        stdout.flush()?;
++        if closed {
++            return Ok(());
+         }
+     }
+ }
+@@ -200,6 +229,10 @@ enum TerminalControlCommand {
+         #[serde(default)]
+         modifiers: u8,
+     },
++    #[serde(rename = "terminal.focus")]
++    Focus { focused: bool },
++    #[serde(rename = "terminal.follow")]
++    Follow {},
+     #[serde(rename = "terminal.release")]
+     Release {},
+ }
+@@ -332,6 +365,8 @@ pub(super) fn terminal_control_command_from_json(raw: &str) -> Result<ClientMess
+                 lines: 1,
+             })
+         }
++        TerminalControlCommand::Focus { focused } => Ok(ClientMessage::ClientShellFocus { focused }),
++        TerminalControlCommand::Follow {} => Ok(ClientMessage::FollowObservedTerminal),
+         TerminalControlCommand::Release {} => Ok(ClientMessage::Detach),
+     }
+ }
+diff --git a/src/pane.rs b/src/pane.rs
+index f80baeb82a158e7b2b1f1bc74a2bde62403678e4..6497fd6fde1ec819f990494e6f82307ffa5507ca 100644
+--- a/src/pane.rs
++++ b/src/pane.rs
+@@ -3587,6 +3587,16 @@ impl PaneRuntime {
+         self.terminal.render(frame, area, show_cursor);
+     }
+ 
++    pub(crate) fn render_observer(
++        &self,
++        frame: &mut Frame,
++        area: Rect,
++        offset: &mut usize,
++        history: &mut usize,
++    ) -> Option<TerminalCursorState> {
++        self.terminal.render_observer(frame, area, offset, history)
++    }
++
+     pub(crate) fn collect_dirty_patch_snapshot(
+         &self,
+         area_width: u16,
+diff --git a/src/pane/terminal.rs b/src/pane/terminal.rs
+index d4b7ef575bd96f71a29f231127a8d693be5dd7b6..c627ca68eaa57987b6f1749b8eeb381377d3ecaf 100644
+--- a/src/pane/terminal.rs
++++ b/src/pane/terminal.rs
+@@ -203,6 +203,7 @@ pub(crate) struct GhosttyPaneCore {
+     #[cfg(windows)]
+     recent_fallback: windows_recent_fallback::Cache,
+     pub render_state: crate::ghostty::RenderState,
++    observer_render_state: Option<crate::ghostty::RenderState>,
+     pub kitty_keyboard: KittyKeyboardTracker,
+     pub initial_default_foreground: Option<crate::ghostty::RgbColor>,
+     pub initial_default_background: Option<crate::ghostty::RgbColor>,
+@@ -548,6 +549,16 @@ impl PaneTerminal {
+         self.ghostty.render(frame, area, show_cursor);
+     }
+ 
++    pub(crate) fn render_observer(
++        &self,
++        frame: &mut Frame,
++        area: Rect,
++        offset: &mut usize,
++        history: &mut usize,
++    ) -> Option<TerminalCursorState> {
++        self.ghostty.render_observer(frame, area, offset, history)
++    }
++
+     pub fn collect_dirty_patch(
+         &self,
+         area_width: u16,
+@@ -1189,6 +1200,7 @@ impl GhosttyPaneTerminal {
+                 #[cfg(windows)]
+                 recent_fallback: windows_recent_fallback::Cache::default(),
+                 render_state,
++                observer_render_state: None,
+                 kitty_keyboard: KittyKeyboardTracker::default(),
+                 initial_default_foreground,
+                 initial_default_background,
+@@ -2358,12 +2370,53 @@ impl GhosttyPaneTerminal {
+         let Ok(mut core) = self.core.lock() else {
+             return;
+         };
++        let cursor = Self::render_locked(&mut core, frame, area, None, show_cursor);
++        if let Some(cursor) = cursor.filter(|cursor| cursor.visible) {
++            frame.set_cursor_position((area.x + cursor.x, area.y + cursor.y));
++        }
++    }
++
++    fn render_observer(
++        &self,
++        frame: &mut Frame,
++        area: Rect,
++        offset: &mut usize,
++        history: &mut usize,
++    ) -> Option<TerminalCursorState> {
++        let mut core = self.core.lock().ok()?;
++        let scrollbar = core.terminal.scrollbar().ok()?;
++        let max_offset = scrollbar.total.saturating_sub(scrollbar.len);
++        let bottom_row = core.terminal.rows().ok()?.saturating_sub(area.height);
++        let live_row = if core.terminal.cursor_visible().ok()? {
++            bottom_row.min(core.terminal.cursor_y().ok()?)
++        } else {
++            bottom_row
++        };
++        let view_history = max_offset.saturating_add(usize::from(live_row));
++        if *offset != 0 {
++            *offset = offset.saturating_add(view_history.saturating_sub(*history)).min(view_history);
++        }
++        *history = view_history;
++        let projected_offset = offset.saturating_sub(usize::from(live_row));
++        let first_row = live_row.saturating_sub((*offset).min(usize::from(live_row)) as u16);
++        Self::render_locked(
++            &mut core, frame, area, Some((projected_offset, first_row)), *offset == 0,
++        )
++    }
++
++    fn render_locked(
++        core: &mut GhosttyPaneCore,
++        frame: &mut Frame,
++        area: Rect,
++        projection: Option<(usize, u16)>,
++        show_cursor: bool,
++    ) -> Option<TerminalCursorState> {
+         if core
+             .terminal
+             .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+             .unwrap_or(false)
+         {
+-            return;
++            return None;
+         }
+         let host_theme = core.host_terminal_theme;
+         let initial_default_foreground = core.initial_default_foreground;
+@@ -2371,12 +2424,28 @@ impl GhosttyPaneTerminal {
+         let GhosttyPaneCore {
+             terminal,
+             render_state,
++            observer_render_state,
+             decscusr_tracker,
+             ..
+-        } = &mut *core;
+-        if render_state.update(terminal).is_err() {
+-            return;
+-        }
++        } = core;
++        let (render_state, first_row) = if let Some((offset, first_row)) = projection {
++            if observer_render_state.is_none() {
++                *observer_render_state = Some(crate::ghostty::RenderState::new().ok()?);
++            }
++            let state = observer_render_state.as_mut()?;
++            state.project(terminal, offset).ok()?;
++            (state, first_row)
++        } else {
++            render_state.update(terminal).ok()?;
++            (render_state, 0)
++        };
++        let current_cursor = cursor_state_from_render_state(render_state, decscusr_tracker);
++        let first_column = if projection.is_some() && show_cursor {
++            current_cursor.filter(|cursor| cursor.visible)
++                .map_or(0, |cursor| cursor.x.saturating_add(1).saturating_sub(area.width))
++        } else {
++            0
++        };
+         let colors = render_state.colors().ok();
+         let default_bg = colors
+             .and_then(|c| ghostty_default_bg(c.background, host_theme, initial_default_background));
+@@ -2389,20 +2458,14 @@ impl GhosttyPaneTerminal {
+             .and_then(|(colors, default)| PaletteOverrides::new(&colors.palette, &default));
+         let hide_kitty_placeholders = crate::kitty_graphics::is_enabled();
+ 
+-        let mut row_iterator = match crate::ghostty::RowIterator::new() {
+-            Ok(iterator) => iterator,
+-            Err(_) => return,
+-        };
+-        let mut row_cells = match crate::ghostty::RowCells::new() {
+-            Ok(cells) => cells,
+-            Err(_) => return,
+-        };
++        let mut row_iterator = crate::ghostty::RowIterator::new().ok()?;
++        let mut row_cells = crate::ghostty::RowCells::new().ok()?;
+         {
+             let buf = frame.buffer_mut();
+-            let mut rows = match render_state.populate_row_iterator(&mut row_iterator) {
+-                Ok(rows) => rows,
+-                Err(_) => return,
+-            };
++            let mut rows = render_state.populate_row_iterator(&mut row_iterator).ok()?;
++            for _ in 0..first_row {
++                rows.next();
++            }
+             let mut grapheme_bytes = Vec::new();
+             let mut symbol_scratch = String::new();
+             let mut y = 0u16;
+@@ -2411,6 +2474,9 @@ impl GhosttyPaneTerminal {
+                     Ok(cells) => cells,
+                     Err(_) => break,
+                 };
++                for _ in 0..first_column {
++                    cells.next();
++                }
+                 let mut x = 0u16;
+                 while x < area.width && cells.next() {
+                     let basic = cells.basic_data().unwrap_or_default();
+@@ -2439,7 +2505,13 @@ impl GhosttyPaneTerminal {
+                     };
+                     let cell = &mut buf[(area.x + x, area.y + y)];
+                     cell.reset();
+-                    cell.set_symbol(symbol);
++                    cell.set_symbol(if projection.is_some() && x + 1 == area.width
++                        && basic.wide == crate::ghostty::CellWide::Wide
++                    {
++                        " "
++                    } else {
++                        symbol
++                    });
+                     cell.set_style(style);
+                     x += 1;
+                 }
+@@ -2459,18 +2531,17 @@ impl GhosttyPaneTerminal {
+             }
+         }
+ 
+-        ghostty_clear_render_dirty(render_state, area.height);
+-
+-        let current_cursor = cursor_state_from_render_state(render_state, decscusr_tracker);
+-        if show_cursor {
+-            if let Some(cursor) =
+-                effective_cursor_state(&mut core, current_cursor).filter(|cursor| cursor.visible)
+-            {
+-                if cursor.x < area.width && cursor.y < area.height {
+-                    frame.set_cursor_position((area.x + cursor.x, area.y + cursor.y));
+-                }
+-            }
+-        }
++        let cursor = if projection.is_some() {
++            current_cursor.filter(|_| show_cursor).map(|mut cursor| {
++                cursor.x = cursor.x.saturating_sub(first_column);
++                cursor.y = cursor.y.saturating_sub(first_row);
++                cursor
++            })
++        } else {
++            ghostty_clear_render_dirty(render_state, area.height);
++            if show_cursor { effective_cursor_state(core, current_cursor) } else { None }
++        };
++        cursor.filter(|cursor| cursor.x < area.width && cursor.y < area.height)
+     }
+ 
+     pub fn collect_dirty_patch(
+diff --git a/src/protocol/wire.rs b/src/protocol/wire.rs
+index ead2ddd7b4a6290eaa054c8b22513c1c685530dd..22c61c010460d569a7357d3f8e9e5bfc88d2bced 100644
+--- a/src/protocol/wire.rs
++++ b/src/protocol/wire.rs
+@@ -281,6 +281,15 @@ impl ClientMouseButton {
+ }
+ 
+ impl ClientMouseKind {
++    pub(crate) fn is_right_button(self) -> bool {
++        matches!(
++            self,
++            Self::Down(ClientMouseButton::Right)
++                | Self::Up(ClientMouseButton::Right)
++                | Self::Drag(ClientMouseButton::Right)
++        )
++    }
++
+     pub(crate) fn from_crossterm(kind: crossterm::event::MouseEventKind) -> Option<Self> {
+         use crossterm::event::MouseEventKind;
+         Some(match kind {
+@@ -614,6 +623,9 @@ pub enum ClientMessage {
+     /// This variant is append-only. Its bincode tag and two-string payload are part
+     /// of endpoint generation 1 and must not change.
+     EndpointControl { kind: String, data: String },
++
++    ObserveLiveTerminal { target: String },
++    FollowObservedTerminal,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+diff --git a/src/server/client_shell.rs b/src/server/client_shell.rs
+index 0a98da0979cecc124de1581939cabfceb0c7d5e9..fdf2db9d3d3cff951fa2c1d572f3f9b7592fbb96 100644
+--- a/src/server/client_shell.rs
++++ b/src/server/client_shell.rs
+@@ -509,7 +509,7 @@ fn render_popup_surface(
+     let runtime = app.terminal_runtimes.get(&popup.terminal_id)?;
+     let content_area = Rect::new(0, 0, geometry.inner.width, geometry.inner.height);
+     let (buffer, cursor) =
+-        crate::server::render_stream::render_terminal_virtual(runtime, content_area);
++        crate::server::render_stream::render_terminal_virtual(runtime, content_area, None);
+     let hyperlinks = runtime.visible_hyperlinks(content_area);
+     let title = app
+         .state
+diff --git a/src/server/client_transport.rs b/src/server/client_transport.rs
+index 0536fe7e93ecf258593d74ded73a4a55e186fefe..96d796c817765c4e2a0d88ad16e64c5bbca475f2 100644
+--- a/src/server/client_transport.rs
++++ b/src/server/client_transport.rs
+@@ -456,6 +456,8 @@ pub(crate) enum ServerEvent {
+     },
+     /// A client requested read-only observation of one terminal.
+     ClientObserveTerminal { client_id: u64, target: String },
++    ClientObserveLiveTerminal { client_id: u64, target: String },
++    ClientFollowObservedTerminal { client_id: u64 },
+     /// A client requested writable control of one terminal.
+     ClientControlTerminal {
+         client_id: u64,
+@@ -1069,7 +1071,8 @@ fn client_read_loop_with_endpoint_controls(
+                     ServerEvent::ClientInput { client_id, data }
+                 }
+             }
+-            ClientMessage::ObserveTerminal { target } => {
++            ref observe @ (ClientMessage::ObserveTerminal { ref target }
++            | ClientMessage::ObserveLiveTerminal { ref target }) => {
+                 #[cfg(unix)]
+                 {
+                     // macOS Unix sockets can block even with per-send MSG_DONTWAIT.
+@@ -1084,7 +1087,14 @@ fn client_read_loop_with_endpoint_controls(
+                         return Err(err);
+                     }
+                 }
+-                ServerEvent::ClientObserveTerminal { client_id, target }
++                if matches!(observe, ClientMessage::ObserveLiveTerminal { .. }) {
++                    ServerEvent::ClientObserveLiveTerminal { client_id, target: target.clone() }
++                } else {
++                    ServerEvent::ClientObserveTerminal { client_id, target: target.clone() }
++                }
++            }
++            ClientMessage::FollowObservedTerminal => {
++                ServerEvent::ClientFollowObservedTerminal { client_id }
+             }
+             ClientMessage::ControlTerminal { target, takeover } => {
+                 ServerEvent::ClientControlTerminal {
+diff --git a/src/server/clients.rs b/src/server/clients.rs
+index 65e875b82605a72b6654037d241ec275cc271f36..37e98b879c51e69690d6fc1bd9127f47fe5ccaeb 100644
+--- a/src/server/clients.rs
++++ b/src/server/clients.rs
+@@ -13,7 +13,41 @@ pub(crate) enum ClientConnectionMode {
+     ClientShell,
+     TerminalPending,
+     TerminalAttach { terminal_id: String },
+-    TerminalObserve { terminal_id: String },
++    TerminalObserve {
++        terminal_id: String,
++        viewport: Option<ObserverViewport>,
++    },
++}
++
++impl ClientConnectionMode {
++    pub(crate) fn size_target(&self) -> Option<&str> {
++        match self {
++            Self::TerminalAttach { terminal_id }
++            | Self::TerminalObserve {
++                terminal_id,
++                viewport: Some(_),
++            } => Some(terminal_id),
++            _ => None,
++        }
++    }
++}
++
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub(crate) struct ObserverViewport {
++    pub offset: usize,
++    pub history: usize,
++}
++
++impl ObserverViewport {
++    pub(super) fn accepts_mouse(
++        &self,
++        (cols, rows): (u16, u16),
++        runtime: &crate::terminal::TerminalRuntime,
++    ) -> bool {
++        self.offset == 0
++            && runtime.current_size() == (rows, cols)
++            && runtime.mouse_reporting_enabled()
++    }
+ }
+ 
+ pub(crate) type RenderTarget = (
+@@ -493,6 +527,7 @@ pub(crate) fn terminal_stream_client_ids(
+             }
+             | ClientConnectionMode::TerminalObserve {
+                 terminal_id: attached,
++                ..
+             } if attached == terminal_id => Some(client_id),
+             _ => None,
+         })
+diff --git a/src/server/headless.rs b/src/server/headless.rs
+index cb2c61964024ed3920b81943998dc03f3e527d0c..3324cd6a753411d641c504aac888d775fd15f4e7 100644
+--- a/src/server/headless.rs
++++ b/src/server/headless.rs
+@@ -228,7 +228,7 @@ pub struct HeadlessServer {
+     server_config_diagnostic: Option<String>,
+     /// Server config warning with keybinding diagnostics removed for local-keybinding clients.
+     server_config_diagnostic_without_keybindings: Option<String>,
+-    /// Writable direct attach owner per terminal id string.
++    /// 直接附加或获得焦点的镜像持有终端尺寸控制权。
+     terminal_attach_owners: HashMap<String, u64>,
+     /// Deferred application-history reads currently driving alternate-screen viewports.
+     pending_alt_screen_reads: Vec<crate::server::alt_screen_read::PendingAltScreenRead>,
+@@ -969,14 +969,8 @@ impl HeadlessServer {
+             let held_inputs = removed.drain_shell_held_inputs();
+             self.release_client_shell_inputs(client_id, held_inputs);
+             crate::server::clipboard_image::remove_files(removed.staged_clipboard_files);
+-            if let ClientConnectionMode::TerminalAttach { terminal_id } = removed.mode {
+-                self.terminal_attach_owners.remove(&terminal_id);
+-                if let Some(terminal_id) = self.terminal_id_by_string(&terminal_id) {
+-                    self.app
+-                        .state
+-                        .direct_attach_resize_locks
+-                        .remove(&terminal_id);
+-                }
++            if let Some(terminal_id) = removed.mode.size_target() {
++                self.release_terminal_size(client_id, terminal_id);
+             }
+         }
+         if should_release_focus {
+@@ -1027,14 +1021,30 @@ impl HeadlessServer {
+ 
+     fn remove_client_and_resize_if_needed(&mut self, client_id: u64) {
+         let restore_shell_controller = self.clients.get(&client_id).and_then(|client| {
+-            let ClientConnectionMode::TerminalAttach { terminal_id } = &client.mode else {
++            let terminal_id = client.mode.size_target()?;
++            if self.terminal_attach_owners.get(terminal_id) != Some(&client_id) {
+                 return None;
+-            };
++            }
+             self.shell_geometry_controller_for_terminal(terminal_id)
+         });
+         self.remove_client(client_id);
+-        if let Some((controller_id, target)) = restore_shell_controller {
+-            self.restore_shell_tab_geometry(controller_id, target);
++        self.restore_terminal_size(restore_shell_controller);
++    }
++
++    fn release_terminal_size(&mut self, client_id: u64, terminal_id: &str) -> bool {
++        if self.terminal_attach_owners.get(terminal_id) != Some(&client_id) {
++            return false;
++        }
++        self.terminal_attach_owners.remove(terminal_id);
++        if let Some(terminal_id) = self.terminal_id_by_string(terminal_id) {
++            self.app.state.direct_attach_resize_locks.remove(&terminal_id);
++        }
++        true
++    }
++
++    fn restore_terminal_size(&mut self, controller: Option<(u64, crate::ui::TabSurfaceTarget)>) {
++        if let Some((client_id, target)) = controller {
++            self.restore_shell_tab_geometry(client_id, target);
+         } else {
+             self.resize_tabs_for_only_shell_client(true);
+         }
+@@ -1301,7 +1311,7 @@ impl HeadlessServer {
+         Some(terminal_id)
+     }
+ 
+-    fn observe_terminal_client(&mut self, client_id: u64, target: String) -> bool {
++    fn observe_terminal_client(&mut self, client_id: u64, target: String, live: bool) -> bool {
+         let Some(terminal_id) = self.resolve_terminal_session_target(client_id, &target, "observe")
+         else {
+             return false;
+@@ -1314,6 +1324,7 @@ impl HeadlessServer {
+         let (cols, rows) = client.terminal_size;
+         client.mode = ClientConnectionMode::TerminalObserve {
+             terminal_id: terminal_id.clone(),
++            viewport: live.then(Default::default),
+         };
+         client.render_state.reset_baseline();
+         client.last_activity = stamp;
+@@ -1326,6 +1337,71 @@ impl HeadlessServer {
+         true
+     }
+ 
++    fn release_focused_pane_observer_size(&mut self, client_id: u64) -> bool {
++        let Some(target) = self.shell_focus_target(client_id) else {
++            return false;
++        };
++        let Some(terminal_id) = self.app.state.workspaces[target.workspace_index]
++            .terminal_id(target.pane_id)
++            .map(|id| id.as_str().to_owned())
++        else {
++            return false;
++        };
++        let Some(&owner) = self.terminal_attach_owners.get(&terminal_id) else {
++            return false;
++        };
++        if !matches!(
++            self.clients.get(&owner).map(|client| &client.mode),
++            Some(ClientConnectionMode::TerminalObserve { .. })
++        ) {
++            return false;
++        }
++        self.release_terminal_size(owner, &terminal_id)
++    }
++
++    fn set_observer_focus(&mut self, client_id: u64, focused: bool) -> bool {
++        let Some(ClientConnection {
++            mode:
++                ClientConnectionMode::TerminalObserve {
++                    terminal_id,
++                    viewport: Some(_),
++                },
++            terminal_size: (cols, rows),
++            cell_size,
++            ..
++        }) = self.clients.get(&client_id) else {
++            return false;
++        };
++        let terminal_id = terminal_id.clone();
++        if !focused {
++            if !self.release_terminal_size(client_id, &terminal_id) {
++                return false;
++            }
++            let controller = self.shell_geometry_controller_for_terminal(&terminal_id);
++            self.restore_terminal_size(controller);
++            return true;
++        }
++        if self.terminal_attach_owners.get(&terminal_id).is_some_and(|owner| {
++            *owner == client_id
++                || matches!(
++                    self.clients.get(owner).map(|client| &client.mode),
++                    Some(ClientConnectionMode::TerminalAttach { .. })
++                )
++        }) {
++            return false;
++        }
++        let Some(id) = self.terminal_id_by_string(&terminal_id) else {
++            return false;
++        };
++        let Some(runtime) = self.app.terminal_runtimes.get(&id) else {
++            return false;
++        };
++        self.terminal_attach_owners.insert(terminal_id, client_id);
++        self.app.state.direct_attach_resize_locks.insert(id);
++        runtime.resize(*rows, *cols, cell_size.width_px, cell_size.height_px);
++        true
++    }
++
+     fn control_terminal_client(&mut self, client_id: u64, target: String, takeover: bool) -> bool {
+         let Some(terminal_id) = self.resolve_terminal_session_target(client_id, &target, "control")
+         else {
+@@ -1345,14 +1421,25 @@ impl HeadlessServer {
+         row: Option<u16>,
+         modifiers: u8,
+     ) -> bool {
+-        let Some(ClientConnection {
+-            mode: ClientConnectionMode::TerminalAttach { terminal_id },
+-            ..
+-        }) = self.clients.get(&client_id)
+-        else {
++        let Some(client) = self.clients.get_mut(&client_id) else {
+             return false;
+         };
+-        let Some(runtime) = self.runtime_for_terminal_id_string(terminal_id) else {
++        if let ClientConnectionMode::TerminalObserve {
++            viewport: Some(viewport), ..
++        } = &mut client.mode
++        {
++            let lines = usize::from(lines);
++            let offset = match direction {
++                AttachScrollDirection::Up => viewport.offset.saturating_add(lines).min(viewport.history),
++                AttachScrollDirection::Down => viewport.offset.saturating_sub(lines),
++            };
++            return std::mem::replace(&mut viewport.offset, offset) != offset;
++        }
++        let ClientConnectionMode::TerminalAttach { terminal_id } = &client.mode else {
++            return false;
++        };
++        let terminal_id = terminal_id.clone();
++        let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) else {
+             return false;
+         };
+ 
+@@ -1379,17 +1466,24 @@ impl HeadlessServer {
+         let Some(client) = self.clients.get(&client_id) else {
+             return false;
+         };
+-        let ClientConnectionMode::TerminalAttach { terminal_id } = &client.mode else {
+-            return false;
++        let (terminal_id, viewport) = match &client.mode {
++            ClientConnectionMode::TerminalAttach { terminal_id } => (terminal_id, None),
++            ClientConnectionMode::TerminalObserve {
++                terminal_id,
++                viewport: Some(view),
++            } if kind.is_right_button() => (terminal_id, Some(view)),
++            _ => return false,
+         };
+-        let terminal_id = terminal_id.clone();
+         let terminal_size = client.terminal_size;
+         let cell_size = client.cell_size;
+         let pixel_mouse = client.pixel_mouse;
+         let host_sgr_pixels_active = client.host_sgr_pixels_active == Some(true);
+-        let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) else {
++        let Some(runtime) = self.runtime_for_terminal_id_string(terminal_id) else {
+             return false;
+         };
++        if viewport.is_some_and(|view| !view.accepts_mouse(terminal_size, runtime)) {
++            return false;
++        }
+         let Some(position) = terminal_attach_mouse_position(
+             runtime,
+             terminal_size,
+@@ -1784,7 +1878,13 @@ impl HeadlessServer {
+             return false;
+         }
+ 
+-        if let Some(existing_owner) = self.terminal_attach_owners.get(&terminal_id).copied() {
++        let existing_attach = self.terminal_attach_owners.get(&terminal_id).copied().filter(|owner| {
++            matches!(
++                self.clients.get(owner).map(|client| &client.mode),
++                Some(ClientConnectionMode::TerminalAttach { .. })
++            )
++        });
++        if let Some(existing_owner) = existing_attach {
+             if existing_owner != client_id && !takeover {
+                 self.send_to_client(
+                     client_id,
+@@ -2053,7 +2153,21 @@ impl HeadlessServer {
+                 takeover,
+             } => self.attach_terminal_client(client_id, terminal_id, takeover),
+             ServerEvent::ClientObserveTerminal { client_id, target } => {
+-                self.observe_terminal_client(client_id, target)
++                self.observe_terminal_client(client_id, target, false)
++            }
++            ServerEvent::ClientObserveLiveTerminal { client_id, target } => {
++                self.observe_terminal_client(client_id, target, true)
++            }
++            ServerEvent::ClientFollowObservedTerminal { client_id } => {
++                if let Some(ClientConnection {
++                    mode: ClientConnectionMode::TerminalObserve { viewport: Some(view), .. },
++                    ..
++                }) = self.clients.get_mut(&client_id)
++                {
++                    std::mem::take(&mut view.offset) != 0
++                } else {
++                    false
++                }
+             }
+             ServerEvent::ClientControlTerminal {
+                 client_id,
+@@ -2184,47 +2298,23 @@ impl HeadlessServer {
+                     height_px: cell_height_px,
+                 };
+                 let pixel_mouse = pixel_mouse && observed.is_known();
+-                let direct_terminal_id = if let Some(ClientConnection {
+-                    mode: ClientConnectionMode::TerminalAttach { terminal_id },
+-                    terminal_size,
+-                    cell_size,
+-                    pixel_mouse: client_pixel_mouse,
+-                    render_state,
+-                    ..
+-                }) = self.clients.get_mut(&client_id)
+-                {
+-                    *terminal_size = (cols, rows);
+-                    *cell_size = observed;
+-                    *client_pixel_mouse = pixel_mouse;
+-                    render_state.request_repaint();
+-                    Some((terminal_id.clone(), *cell_size))
+-                } else {
+-                    None
++                let Some(client) = self.clients.get_mut(&client_id) else {
++                    return false;
+                 };
+-                if let Some((terminal_id, cell_size)) = direct_terminal_id {
+-                    if let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) {
+-                        runtime.resize(rows, cols, cell_size.width_px, cell_size.height_px);
+-                    }
+-                    return true;
+-                }
+-                if let Some(ClientConnection {
+-                    mode:
+-                        ClientConnectionMode::TerminalObserve { .. }
+-                        | ClientConnectionMode::TerminalPending,
+-                    terminal_size,
+-                    cell_size,
+-                    pixel_mouse: client_pixel_mouse,
+-                    render_state,
+-                    ..
+-                }) = self.clients.get_mut(&client_id)
++                let terminal_id = client.mode.size_target().map(str::to_owned);
++                client.terminal_size = (cols, rows);
++                client.cell_size = observed;
++                client.pixel_mouse = pixel_mouse;
++                client.render_state.request_repaint();
++                let owned_terminal = terminal_id
++                    .filter(|id| self.terminal_attach_owners.get(id) == Some(&client_id));
++                if let Some(runtime) = owned_terminal
++                    .as_deref()
++                    .and_then(|id| self.runtime_for_terminal_id_string(id))
+                 {
+-                    *terminal_size = (cols, rows);
+-                    *cell_size = observed;
+-                    *client_pixel_mouse = pixel_mouse;
+-                    render_state.request_repaint();
+-                    return true;
++                    runtime.resize(rows, cols, observed.width_px, observed.height_px);
+                 }
+-                false
++                true
+             }
+             ServerEvent::ClientShellResize {
+                 client_id,
+@@ -2284,6 +2374,12 @@ impl HeadlessServer {
+                 let Some(client) = self.clients.get(&client_id) else {
+                     return false;
+                 };
++                if matches!(
++                    client.mode,
++                    ClientConnectionMode::TerminalObserve { viewport: Some(_), .. }
++                ) {
++                    return self.set_observer_focus(client_id, focused);
++                }
+                 if !client.is_active_shell_client() || client.outer_terminal_focus == Some(focused)
+                 {
+                     return false;
+@@ -2300,7 +2396,11 @@ impl HeadlessServer {
+                 }
+                 if focused {
+                     self.promote_client_to_foreground(client_id);
+-                    self.claim_shell_tab_geometry(client_id, false);
++                    let released_observer = self.release_focused_pane_observer_size(client_id);
++                    let claimed = self.claim_shell_tab_geometry(client_id, false);
++                    if released_observer && !claimed {
++                        self.resize_shell_tab_if_controller(client_id, false);
++                    }
+                     if !another_focused_viewer {
+                         if let Some(target) = self.shell_focus_target(client_id) {
+                             self.send_shell_focus_target(
+diff --git a/src/server/headless/render.rs b/src/server/headless/render.rs
+index aa075a956eb48df886b7fea90208851a48c8822e..d76f7c23149fb0405f8afcf5aa287cc27dc12558 100644
+--- a/src/server/headless/render.rs
++++ b/src/server/headless/render.rs
+@@ -134,8 +134,13 @@ impl HeadlessServer {
+                             .is_some_and(crate::terminal::TerminalRuntime::sgr_pixel_mouse_enabled);
+                     Some((client_id, child_requests_mouse, sgr_pixels))
+                 }
++                ClientConnectionMode::TerminalObserve { terminal_id, viewport: Some(view) } => {
++                    let enabled = self.runtime_for_terminal_id_string(terminal_id)
++                        .is_some_and(|runtime| view.accepts_mouse(client.terminal_size, runtime));
++                    Some((client_id, enabled, false))
++                }
+                 ClientConnectionMode::TerminalPending
+-                | ClientConnectionMode::TerminalObserve { .. } => None,
++                | ClientConnectionMode::TerminalObserve { viewport: None, .. } => None,
+             })
+             .collect::<Vec<_>>();
+ 
+@@ -356,7 +361,7 @@ impl HeadlessServer {
+                 }
+                 ClientConnectionMode::ClientShell => {}
+                 ClientConnectionMode::TerminalAttach { terminal_id }
+-                | ClientConnectionMode::TerminalObserve { terminal_id } => {
++                | ClientConnectionMode::TerminalObserve { terminal_id, .. } => {
+                     direct_terminal_targets.insert(terminal_id.as_str());
+                 }
+                 ClientConnectionMode::TerminalPending => {}
+@@ -735,6 +740,10 @@ impl HeadlessServer {
+                 }
+             }
+             let mut surface_parts = None;
++            let mut observer_viewport = match &mode {
++                ClientConnectionMode::TerminalObserve { viewport, .. } => *viewport,
++                _ => None,
++            };
+             let frame = match mode {
+                 ClientConnectionMode::ClientShell => {
+                     let crate::server::client_shell::RenderedPaneSurface {
+@@ -758,7 +767,7 @@ impl HeadlessServer {
+                 }
+                 ClientConnectionMode::TerminalPending => continue,
+                 ClientConnectionMode::TerminalAttach { terminal_id }
+-                | ClientConnectionMode::TerminalObserve { terminal_id } => {
++                | ClientConnectionMode::TerminalObserve { terminal_id, .. } => {
+                     let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) else {
+                         self.send_to_client(
+                             client_id,
+@@ -779,14 +788,21 @@ impl HeadlessServer {
+                         continue;
+                     }
+                     let render_started = crate::render_prof::timer();
+-                    let (buffer, cursor) =
+-                        crate::server::render_stream::render_terminal_virtual(runtime, area);
++                    let (buffer, cursor) = crate::server::render_stream::render_terminal_virtual(
++                        runtime,
++                        area,
++                        observer_viewport.as_mut(),
++                    );
+                     crate::render_prof::duration_since(
+                         "full_render.render_terminal_virtual",
+                         render_started,
+                     );
+                     let hyperlinks_started = crate::render_prof::timer();
+-                    let hyperlinks = runtime.visible_hyperlinks(area);
++                    let hyperlinks = if observer_viewport.is_some() {
++                        Vec::new()
++                    } else {
++                        runtime.visible_hyperlinks(area)
++                    };
+                     crate::render_prof::duration_since(
+                         "full_render.visible_hyperlinks",
+                         hyperlinks_started,
+@@ -829,6 +845,9 @@ impl HeadlessServer {
+             let Some(client) = self.clients.get_mut(&client_id) else {
+                 continue;
+             };
++            if let ClientConnectionMode::TerminalObserve { viewport, .. } = &mut client.mode {
++                *viewport = observer_viewport;
++            }
+             let Some(writer) = client.writer.as_ref().cloned() else {
+                 crate::render_prof::event("full_render.writer_missing");
+                 continue;
+diff --git a/src/server/headless/tests/mod.rs b/src/server/headless/tests/mod.rs
+index 3ab7ec0fd6c991565c39f0690b333a2d6e842ec0..3c2c32a5d256b3d6b42f1688eb4c73e3957fa1f6 100644
+--- a/src/server/headless/tests/mod.rs
++++ b/src/server/headless/tests/mod.rs
+@@ -4472,7 +4472,7 @@ fn direct_terminal_observer_keeps_hidden_pty_source_renderable_with_client_shell
+     server.clients.insert(
+         2,
+         ClientConnection::new_with_mode(
+-            ClientConnectionMode::TerminalObserve { terminal_id },
++            ClientConnectionMode::TerminalObserve { terminal_id, viewport: None },
+             (80, 24),
+             crate::kitty_graphics::HostCellSize::default(),
+             2,
+@@ -4501,7 +4501,7 @@ fn terminal_observe_resolves_public_pane_id() {
+ 
+         assert!(matches!(
+             server.clients.get(&7).map(|client| &client.mode),
+-            Some(ClientConnectionMode::TerminalObserve { terminal_id: observed })
++            Some(ClientConnectionMode::TerminalObserve { terminal_id: observed, .. })
+                 if observed == &terminal_id.to_string()
+         ));
+     });
+@@ -4675,7 +4675,7 @@ fn terminal_observe_can_coexist_with_terminal_control() {
+         );
+         assert!(matches!(
+             server.clients.get(&8).map(|client| &client.mode),
+-            Some(ClientConnectionMode::TerminalObserve { terminal_id })
++            Some(ClientConnectionMode::TerminalObserve { terminal_id, .. })
+                 if terminal_id == &terminal_id_string
+         ));
+         assert_eq!(
+diff --git a/src/server/render_stream.rs b/src/server/render_stream.rs
+index aa1bbabe4f91926140a8f90974a2cf8b04aa2f9d..d851c4bfa437ee4bdc449920336bcd3ae1de98e0 100644
+--- a/src/server/render_stream.rs
++++ b/src/server/render_stream.rs
+@@ -578,18 +578,32 @@ pub(crate) fn render_tab_surface_virtual(
+ pub(crate) fn render_terminal_virtual(
+     runtime: &crate::terminal::TerminalRuntime,
+     area: Rect,
++    mut viewport: Option<&mut crate::server::clients::ObserverViewport>,
+ ) -> (ratatui::buffer::Buffer, Option<CursorState>) {
+     let suppress_cursor = runtime.synchronized_output_active();
+     let backend = CursorTrackingBackend::new(area.width, area.height);
+     let mut terminal = ratatui::Terminal::new(backend).expect("TestBackend::new should never fail");
++    let mut live_cursor = None;
+ 
+     terminal
+         .draw(|frame| {
+-            runtime.render(frame, area, true);
++            if let Some(view) = viewport.as_deref_mut() {
++                live_cursor = runtime.render_observer(frame, area, &mut view.offset, &mut view.history);
++            } else {
++                runtime.render(frame, area, true);
++            }
+         })
+         .expect("render to TestBackend should never fail");
+ 
+     let buffer = terminal.backend().buffer().clone();
++    if viewport.is_some() {
++        return (buffer, live_cursor.map(|cursor| CursorState {
++            x: cursor.x,
++            y: cursor.y,
++            visible: cursor.visible,
++            shape: cursor.shape,
++        }));
++    }
+     let cursor = (!suppress_cursor)
+         .then(|| runtime.cursor_state(area, true))
+         .flatten()
+diff --git a/src/terminal/runtime.rs b/src/terminal/runtime.rs
+index 23b61da26a7ade005ac6263e87b2becdebd225d2..ce891f3b380175189bd1a9a76c62789abec3b0a9 100644
+--- a/src/terminal/runtime.rs
++++ b/src/terminal/runtime.rs
+@@ -423,6 +423,16 @@ impl TerminalRuntime {
+         self.0.render(frame, area, show_cursor);
+     }
+ 
++    pub(crate) fn render_observer(
++        &self,
++        frame: &mut Frame,
++        area: Rect,
++        offset: &mut usize,
++        history: &mut usize,
++    ) -> Option<crate::pane::TerminalCursorState> {
++        self.0.render_observer(frame, area, offset, history)
++    }
++
+     pub(crate) fn collect_dirty_patch_snapshot(
+         &self,
+         area_width: u16,
+diff --git a/vendor/libghostty-vt/include/ghostty/vt/render.h b/vendor/libghostty-vt/include/ghostty/vt/render.h
+index f6b5e222292e441775ec6a38407ec4c6eccf63b3..1b7db1e8019a430b918bfa09b7677f0792824b11 100644
+--- a/vendor/libghostty-vt/include/ghostty/vt/render.h
++++ b/vendor/libghostty-vt/include/ghostty/vt/render.h
+@@ -429,6 +429,11 @@ GHOSTTY_API void ghostty_render_state_free(GhosttyRenderState state);
+ GHOSTTY_API GhosttyResult ghostty_render_state_update(GhosttyRenderState state,
+                                           GhosttyTerminal terminal);
+ 
++/** Project a viewport at a row offset above the active screen. */
++GHOSTTY_API GhosttyResult ghostty_render_state_project(GhosttyRenderState state,
++                                           GhosttyTerminal terminal,
++                                           size_t offset);
++
+ /**
+  * Begin an update of a render state instance from a terminal.
+  *
+diff --git a/vendor/libghostty-vt/src/lib_vt.zig b/vendor/libghostty-vt/src/lib_vt.zig
+index 05bc0baa153eb00847890f4da48dc614ae155a7e..fe231e25da77eea38e00da9f244c988350dad529 100644
+--- a/vendor/libghostty-vt/src/lib_vt.zig
++++ b/vendor/libghostty-vt/src/lib_vt.zig
+@@ -293,6 +293,7 @@ comptime {
+         if (features.render_state) {
+             @export(&c.render_state_new, .{ .name = "ghostty_render_state_new" });
+             @export(&c.render_state_update, .{ .name = "ghostty_render_state_update" });
++            @export(&c.render_state_project, .{ .name = "ghostty_render_state_project" });
+             @export(&c.render_state_begin_update, .{ .name = "ghostty_render_state_begin_update" });
+             @export(&c.render_state_end_update, .{ .name = "ghostty_render_state_end_update" });
+             @export(&c.render_state_clean, .{ .name = "ghostty_render_state_clean" });
+diff --git a/vendor/libghostty-vt/src/terminal/c/main.zig b/vendor/libghostty-vt/src/terminal/c/main.zig
+index 5ac299ab2f56cf69164dc87929f4336330b5dbef..172a87c9918fbb8d2c7dad10497fc77e0ca6032f 100644
+--- a/vendor/libghostty-vt/src/terminal/c/main.zig
++++ b/vendor/libghostty-vt/src/terminal/c/main.zig
+@@ -87,6 +87,7 @@ pub const formatter_free = formatter.free;
+ pub const render_state_new = render.new;
+ pub const render_state_free = render.free;
+ pub const render_state_update = render.update;
++pub const render_state_project = render.project;
+ pub const render_state_begin_update = render.begin_update;
+ pub const render_state_end_update = render.end_update;
+ pub const render_state_clean = render.clean;
+diff --git a/vendor/libghostty-vt/src/terminal/c/render.zig b/vendor/libghostty-vt/src/terminal/c/render.zig
+index c108456f2e66be8e23c1a9677fa46c4c1d0dc903..4c9ed90057dc004b1618d36971db079336b62075 100644
+--- a/vendor/libghostty-vt/src/terminal/c/render.zig
++++ b/vendor/libghostty-vt/src/terminal/c/render.zig
+@@ -222,6 +222,17 @@ pub fn update(
+     return .success;
+ }
+ 
++pub fn project(
++    state_: RenderState,
++    terminal_: terminal_c.Terminal,
++    offset: usize,
++) callconv(lib.calling_conv) Result {
++    const state = state_ orelse return .invalid_value;
++    const t = (terminal_ orelse return .invalid_value).terminal;
++    state.state.project(state.alloc, t, offset) catch return .out_of_memory;
++    return .success;
++}
++
+ pub fn begin_update(
+     state_: RenderState,
+     terminal_: terminal_c.Terminal,
+diff --git a/vendor/libghostty-vt/src/terminal/render.zig b/vendor/libghostty-vt/src/terminal/render.zig
+index 6bcddb2c2b7dc5f468af6d1d060dc128532eabd6..d94b131a59b226d676189695a6625b78972f73f8 100644
+--- a/vendor/libghostty-vt/src/terminal/render.zig
++++ b/vendor/libghostty-vt/src/terminal/render.zig
+@@ -374,10 +374,35 @@ pub const RenderState = struct {
+         self: *RenderState,
+         alloc: Allocator,
+         t: *Terminal,
++    ) Allocator.Error!void {
++        const viewport_pin = t.screens.active.pages.getTopLeft(.viewport);
++        try self.beginUpdateAt(alloc, t, viewport_pin, true);
++    }
++
++    pub fn project(
++        self: *RenderState,
++        alloc: Allocator,
++        t: *Terminal,
++        offset: usize,
++    ) Allocator.Error!void {
++        const pages = &t.screens.active.pages;
++        const pin = pages.getTopLeft(.active).up(offset) orelse pages.getTopLeft(.screen);
++        try self.beginUpdateAt(alloc, t, pin, false);
++        self.endUpdate();
++    }
++
++    fn beginUpdateAt(
++        self: *RenderState,
++        alloc: Allocator,
++        t: *Terminal,
++        viewport_pin: PageList.Pin,
++        consume_dirty: bool,
+     ) Allocator.Error!void {
+         const s: *Screen = t.screens.active;
+-        const viewport_pin = s.pages.getTopLeft(.viewport);
+         const redraw = redraw: {
++            // 每个镜像独立构建画面，源渲染器负责消费终端刷新标记。
++            if (!consume_dirty) break :redraw true;
++
+             // If our screen key changed, we need to do a full rebuild
+             // because our render state is viewport-specific.
+             if (t.screens.active_key != self.screen) break :redraw true;
+@@ -574,10 +599,8 @@ pub const RenderState = struct {
+             }
+ 
+             // The page-level dirty flag applies to every row in the chunk.
+-            // We consume (clear) it now; each node appears at most once in
+-            // this iteration and we're the only consumer of dirty state.
+             const page_dirty = p.dirty;
+-            if (page_dirty) p.dirty = false;
++            if (consume_dirty and page_dirty) p.dirty = false;
+ 
+             // Get our contiguous rows for this chunk.
+             const page_rows: []page.Row = p.rows.ptr(p.memory)[chunk.start..][0..take];
+@@ -643,7 +666,7 @@ pub const RenderState = struct {
+                 // Rebuild every row in the chunk.
+                 any_dirty = true;
+                 for (page_rows, 0..) |*page_row, i| {
+-                    page_row.dirty = false;
++                    if (consume_dirty) page_row.dirty = false;
+                     try builder.row(p, page_row, y + i);
+                 }
+             }
+@@ -739,9 +762,10 @@ pub const RenderState = struct {
+             self.dirty = .partial;
+         }
+ 
+-        // Clear our dirty flags
+-        t.flags.dirty = .{};
+-        s.dirty = .{};
++        if (consume_dirty) {
++            t.flags.dirty = .{};
++            s.dirty = .{};
++        }
+     }
+ 
+     /// Complete a prior `beginUpdate` call by performing any deferred
