@@ -69,7 +69,7 @@ else
   if [ -n "$linked" ]; then
     herdr plugin unlink local.herdr-bridge
   fi
-  herdr plugin link --enabled "$repo_root/plugin"
+  herdr plugin link "$repo_root/plugin" --enabled
 fi
 
 cat <<EOF
