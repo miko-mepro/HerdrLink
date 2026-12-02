@@ -1,4 +1,4 @@
-# Herdr TUI 与 App 镜像
+# HerdrLink
 
 把 Herdr TUI 和 Herdr App 的终端对接起来：同一次会话可以在两个前端操作，窗格、标签、名称和 Agent 状态自动同步，两个前端各自保留滚动位置和窗格布局。
 
@@ -120,7 +120,7 @@ ZIG_ROOT=$BUILD_ROOT ZIG_REAL=/path/to/zig ./build/fetch-zig-deps.py build.log
 1. 备份现有二进制到 `~/.local/share/herdr-tools/backups/<时间戳>/`。
 2. 安装 `~/.local/bin/herdr`、`~/.local/bin/herdr-core`，并保持 `~/.local/bin/hc` 指向 `herdr-core`。
 3. 安装 `~/.local/share/herdr-app/herdr-app`（沿用 `~/.local/bin/herdr-app` 的软链目标）。
-4. 复制 App 模块到 `~/.config/herdr-app/mods/herdr-tui/`，并在 `~/.config/herdr-core/bridge-tui` 登记 TUI 的可执行文件路径。
+4. 复制 App 模块到 `~/.config/herdr-app/mods/herdr-tui/`，把 `~/.local/share/herdr-tools/herdrlink` 指向 `<仓库>/plugin`，并在 `~/.config/herdr-core/bridge-tui` 登记 TUI 的可执行文件路径。
 5. 链接 TUI 插件，命令为 `herdr plugin link <仓库>/plugin --enabled`。
 
 完成后重启使新版本生效：
@@ -133,20 +133,23 @@ hc server restart
 
 TUI 的热切换保留现有窗格和程序；Core 重启后 holder 进程继续持有终端，程序不中断。
 
-手工安装时，链接插件并登记 TUI 的可执行文件路径：
+手工安装时，链接插件、指向仓库插件目录并登记 TUI 的可执行文件路径：
 
 ```bash
 herdr plugin link "$PWD/plugin" --enabled
 core_config=${XDG_CONFIG_HOME:-"$HOME/.config"}/herdr-core
 mkdir -p "$core_config"
 printf '%s\n' "$(command -v herdr)" > "$core_config/bridge-tui"
+share_dir=${XDG_DATA_HOME:-"$HOME/.local/share"}/herdr-tools
+mkdir -p "$share_dir"
+ln -sfn "$PWD/plugin" "$share_dir/herdrlink"
 ```
 
-插件 ID 为 `local.herdr-bridge`。插件状态和映射位于 `~/.local/state/herdr/plugins/local.herdr-bridge/`，重新链接不会丢失映射。
+插件 ID 为 `local.herdrlink`。插件状态和映射位于 `~/.local/state/herdr/plugins/local.herdrlink/`，重新链接不会丢失映射。
 
 ## 配置
 
-自动同步开关在 `~/.config/herdr/plugins/config/local.herdr-bridge/sync.json`，两个方向默认开启，服务在下一轮同步时读取：
+自动同步开关在 `~/.config/herdr/plugins/config/local.herdrlink/sync.json`，两个方向默认开启，服务在下一轮同步时读取：
 
 ```json
 {
@@ -172,7 +175,7 @@ printf '%s\n' "$(command -v herdr)" > "$core_config/bridge-tui"
 
 | 现象 | 处理 |
 | --- | --- |
-| 镜像没有随对端出现 | 查看 `~/.local/state/herdr/plugins/local.herdr-bridge/sync.log`；`bash plugin/scripts/ensure-sync.sh` 重新拉起 watcher |
+| 镜像没有随对端出现 | 查看 `~/.local/state/herdr/plugins/local.herdrlink/sync.log`；`bash plugin/scripts/ensure-sync.sh` 重新拉起 watcher |
 | 方向开关不生效 | 确认 `sync.json` 是合法 JSON，值为布尔；服务在下一轮同步时读取 |
 | 右键没有到达源程序 | 源程序需开启鼠标上报；镜像需处于实时状态（未滚动到历史） |
 | 镜像尺寸不对 | 确认 App 和 TUI 都已更新并重启，切到对应标签检查可见窗格 |

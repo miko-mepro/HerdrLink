@@ -1,5 +1,5 @@
-id = "local.herdr-bridge"
-name = "Herdr TUI 与 App"
+id = "local.herdrlink"
+name = "HerdrLink"
 version = "0.1.0"
 min_herdr_version = "0.9.5"
 description = "在 Herdr TUI 和 App 之间同步窗格及 Agent 状态"

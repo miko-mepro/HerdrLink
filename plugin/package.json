@@ -1,7 +1,7 @@
 {
-  "name": "herdr-bridge",
+  "name": "herdrlink",
   "version": "0.1.0",
-  "description": "Local terminal bridge for Herdr TUI and App",
+  "description": "HerdrLink: operate the same terminals in Herdr TUI and App",
   "author": "barnuri",
   "license": "MIT",
   "type": "commonjs",

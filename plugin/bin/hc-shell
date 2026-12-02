@@ -21,7 +21,7 @@ done
 command -v hc >/dev/null 2>&1 && command -v node >/dev/null 2>&1 || plain "$@"
 
 root="$(cd "$(dirname "$self")/.." && pwd)"
-dir="${HERDR_PLUGIN_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr/plugins/local.herdr-bridge}"
+dir="${HERDR_PLUGIN_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr/plugins/local.herdrlink}"
 mkdir -p "$dir" 2>/dev/null
 log="$dir/hc-shell.log"
 address="$(HC_REAL_SHELL="$real" node "$root/bin/shell-hook.js" 2>>"$log")" && [ -n "$address" ] || plain "$@"

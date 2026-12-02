@@ -2,7 +2,7 @@
 # 服务启动时拉起 Core。窗格聚焦也会检查同步服务是否仍在运行。
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DIR="${HERDR_PLUGIN_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr/plugins/local.herdr-bridge}"
+DIR="${HERDR_PLUGIN_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr/plugins/local.herdrlink}"
 if [[ ${1:-} == --startup ]]; then
   mkdir -p "$DIR" || exit 1
   if ! "${HC_BIN_PATH:-hc}" server start >>"$DIR/sync.log" 2>&1; then

@@ -37,7 +37,8 @@ app_target=$HOME/.local/share/herdr-app/herdr-app
 if [ -L "$bin_dir/herdr-app" ]; then
   app_target=$(readlink -f "$bin_dir/herdr-app")
 fi
-mod_dir=${XDG_CONFIG_HOME:-"$HOME/.config"}/herdr-app/mods/herdr-tui
+mod_dir=${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app/mods/herdr-tui
+share_dir=${XDG_DATA_HOME:-$HOME/.local/share}/herdr-tools
 backup_dir=${XDG_DATA_HOME:-"$HOME/.local/share"}/herdr-tools/backups/$(date +%Y%m%d-%H%M%S)
 
 install_binary() {
@@ -65,14 +66,15 @@ mv -f "$core_config/bridge-tui.new" "$core_config/bridge-tui"
 mkdir -p "$mod_dir"
 install -m 0644 "$repo_root/plugin/app/herdr-tui/main.js" "$mod_dir/main.js"
 install -m 0644 "$repo_root/plugin/app/herdr-tui/mod.json" "$mod_dir/mod.json"
-echo "已更新 $mod_dir"
+ln -sfn "$repo_root/plugin" "$share_dir/herdrlink"
+echo "已更新 $mod_dir，App 模块通过 $share_dir/herdrlink 调用仓库插件"
 
-linked=$(herdr plugin list 2>/dev/null | sed -n 's/^.*local\.herdr-bridge.*\[local:\(.*\)\].*$/\1/p')
+linked=$(herdr plugin list 2>/dev/null | sed -n 's/^.*local\.herdrlink.*\[local:\(.*\)\].*$/\1/p')
 if [ "$linked" = "$repo_root/plugin" ]; then
   echo "插件已链接到 $repo_root/plugin"
 else
   if [ -n "$linked" ]; then
-    herdr plugin unlink local.herdr-bridge
+    herdr plugin unlink local.herdrlink
   fi
   herdr plugin link "$repo_root/plugin" --enabled
 fi

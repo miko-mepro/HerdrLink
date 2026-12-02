@@ -2,7 +2,7 @@
 
 const { execFileSync } = require('node:child_process');
 
-const PLUGIN_ID = 'local.herdr-bridge';
+const PLUGIN_ID = 'local.herdrlink';
 
 function herdrBinary() {
   return process.env.HERDR_BIN_PATH || 'herdr';

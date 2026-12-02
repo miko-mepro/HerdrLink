@@ -76,7 +76,7 @@ export default class TuiTerminalPicker extends View {
     const localSpaces = spaces().filter((space) => space.machine === null);
     const current = localSpaces.find((space) => space.id === origin?.space);
     const target = current ?? localSpaces[0];
-    const argv = ['node', `${home()}/.local/share/herdr-tools/herdr-bridge/bin/tui-view.js`, row.terminal, row.pane];
+    const argv = ['node', `${home()}/.local/share/herdr-tools/herdrlink/bin/tui-view.js`, row.terminal, row.pane];
     const name = `TUI · ${row.title}`;
     let action;
     let args;
