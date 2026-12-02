@@ -246,30 +246,32 @@ index 0000000000000000000000000000000000000000..0f3fa974d1b2ec0a0cb9727a480029ac
 +    wide
 +}
 diff --git a/crates/herdr-core/src/api.rs b/crates/herdr-core/src/api.rs
-index 06889e5d4f69918321920078e04a05c80ae856a5..6fde3d1adc36966a3502e2acf7854ccea8ea45aa 100644
+index 06889e5d4f69918321920078e04a05c80ae856a5..1ae182cf9a2e868ad8d6fab42fbc289a129aae40 100644
 --- a/crates/herdr-core/src/api.rs
 +++ b/crates/herdr-core/src/api.rs
-@@ -21,6 +21,7 @@ pub const FEATURES: &[&str] = &[
+@@ -21,6 +21,8 @@ pub const FEATURES: &[&str] = &[
      "status",
      "shell",
      "resize_notifications",
 +    crate::wire::VIEWPORT_FEATURE,
++    crate::wire::VIEWPORT_VISIBILITY_FEATURE,
      "automatic_input",
      "restart_environment",
      "put_chunks",
-@@ -467,6 +468,7 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
+@@ -467,6 +469,8 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
      }
      let req = crate::viewers::AttachRequest {
          observe: p.observe,
 +        keep_source_size: p.keep_source_size,
++        size_visible: p.size_visible,
          resize_notifications: p.resize_notifications,
          history: p.history,
          size: (p.cols, p.rows),
 diff --git a/crates/herdr-core/src/api/types.rs b/crates/herdr-core/src/api/types.rs
-index ce42234d2ab1843ad90de77d74edcf14c5fa80eb..df803dd971a9f0a49f9c5c7c8f39069fa336b3fd 100644
+index ce42234d2ab1843ad90de77d74edcf14c5fa80eb..c4c14d6c1d7e1943013ac7615de1f26d4135ab05 100644
 --- a/crates/herdr-core/src/api/types.rs
 +++ b/crates/herdr-core/src/api/types.rs
-@@ -401,6 +401,10 @@ pub struct AttachParams {
+@@ -401,6 +401,14 @@ pub struct AttachParams {
      #[arg(long)]
      #[serde(default)]
      pub observe: bool,
@@ -277,31 +279,38 @@ index ce42234d2ab1843ad90de77d74edcf14c5fa80eb..df803dd971a9f0a49f9c5c7c8f39069f
 +    #[arg(long, conflicts_with = "observe")]
 +    #[serde(default)]
 +    pub keep_source_size: bool,
++    /// 当前窗格是否在前台。省略时沿用普通连接的尺寸控制规则。
++    #[arg(skip)]
++    #[serde(default)]
++    pub size_visible: Option<bool>,
      /// Observer understands core-to-viewer RESIZE before replacement paints.
      #[arg(skip)]
      #[serde(default)]
-@@ -430,8 +434,9 @@ pub struct AttachParams {
+@@ -430,8 +438,9 @@ pub struct AttachParams {
  
  #[derive(Serialize, JsonSchema)]
  pub struct AttachResult {
 -    /// Stream channel: first paint, then live bytes. Send keys as DATA on it;
 -    /// RESIZE, FOCUS, FACTS, CREDIT and CLOSE frames control it.
 +    /// Stream channel for terminal output. Send keys as DATA and use RESIZE,
-+    /// FOCUS, FACTS, CREDIT and CLOSE to control the stream. With keep_source_size,
++    /// FOCUS, VISIBILITY, FACTS, CREDIT and CLOSE to control the stream. With keep_source_size,
 +    /// SCROLL moves through the viewer's history.
      pub channel: u32,
      pub terminal: Public,
      /// True only when the entire path sends RESIZE before replacement paints.
 diff --git a/crates/herdr-core/src/attach.rs b/crates/herdr-core/src/attach.rs
-index d638d08fda61ab8ad106a2070a3568c49462a32a..b43c5edcec55a513183f40ac06dae3ad3d650710 100644
+index d638d08fda61ab8ad106a2070a3568c49462a32a..7b37b5c13cd62973576d95cce8d37ce1c94fa8a8 100644
 --- a/crates/herdr-core/src/attach.rs
 +++ b/crates/herdr-core/src/attach.rs
-@@ -164,7 +164,53 @@ fn parse_rgb(body: &[u8]) -> Option<String> {
+@@ -164,7 +164,64 @@ fn parse_rgb(body: &[u8]) -> Option<String> {
      Some(format!("#{:02x}{:02x}{:02x}", byte(r)?, byte(g)?, byte(b)?))
  }
  
 -pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Result<String, RpcError> {
-+fn send_viewport_input(input: &[u8], pasting: &mut bool, mut send: impl FnMut(u8, &[u8])) {
++const VIEWPORT_VISIBLE: &[u8] = b"\x1b[?999;1n";
++const VIEWPORT_HIDDEN: &[u8] = b"\x1b[?999;2n";
++
++fn send_viewport_input(input: &[u8], pasting: &mut bool, visibility: bool, mut send: impl FnMut(u8, &[u8])) {
 +    let (mut from, mut at) = (0, 0);
 +    while let Some(next) = input[at..].iter().position(|b| *b == 0x1b) {
 +        at += next;
@@ -312,6 +321,14 @@ index d638d08fda61ab8ad106a2070a3568c49462a32a..b43c5edcec55a513183f40ac06dae3ad
 +            }
 +        } else if rest.starts_with(b"\x1b[200~") {
 +            *pasting = true;
++        } else if visibility && (rest.starts_with(VIEWPORT_VISIBLE) || rest.starts_with(VIEWPORT_HIDDEN)) {
++            if from < at {
++                send(wire::DATA, &input[from..at]);
++            }
++            send(wire::VISIBILITY, &[u8::from(rest.starts_with(VIEWPORT_VISIBLE))]);
++            from = at + VIEWPORT_VISIBLE.len();
++            at = from;
++            continue;
 +        } else if let Some(report) = rest.strip_prefix(b"\x1b[<")
 +            && let Some(end) = report.iter().position(|b| !b.is_ascii_digit() && *b != b';')
 +            && matches!(report[end], b'M' | b'm')
@@ -351,28 +368,31 @@ index d638d08fda61ab8ad106a2070a3568c49462a32a..b43c5edcec55a513183f40ac06dae3ad
      use std::io::IsTerminal;
      let detach_key = crate::config::load(&paths.config)?.detach_key()?;
      let tty = std::io::stdin().is_terminal();
-@@ -199,7 +245,19 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
+@@ -199,7 +256,22 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
      (&stream)
          .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n")
          .map_err(lost)?;
 -    reader.read_line(&mut String::new()).map_err(lost)?;
 +    let mut hello = String::new();
 +    reader.read_line(&mut hello).map_err(lost)?;
++    let mut visibility = false;
 +    if keep_source_size {
 +        let reply: Value = serde_json::from_str(&hello).map_err(|err| RpcError::internal(err.to_string()))?;
-+        let supported = reply["result"]["features"]
-+            .as_array()
-+            .is_some_and(|features| features.iter().any(|f| f == wire::VIEWPORT_FEATURE));
-+        if !supported {
++        let has_feature = |feature: &str| {
++            reply["result"]["features"].as_array().is_some_and(|features| features.iter().any(|f| f == feature))
++        };
++        if !has_feature(wire::VIEWPORT_FEATURE) {
 +            return Err(RpcError::new(
 +                "unsupported", "core does not support --keep-source-size", "update the running core",
 +            ));
 +        }
++        visibility = tty && !terminal.contains('/') && std::env::var("HERDR_ENV").as_deref() == Ok("1")
++            && has_feature(wire::VIEWPORT_VISIBILITY_FEATURE);
 +    }
      let writer = Arc::new(Mutex::new(stream));
      let send = {
          let writer = writer.clone();
-@@ -210,7 +268,8 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
+@@ -210,7 +282,8 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
  
      let (cols, rows) = window_size();
      let caller = crate::client::terminal_id();
@@ -382,7 +402,17 @@ index d638d08fda61ab8ad106a2070a3568c49462a32a..b43c5edcec55a513183f40ac06dae3ad
      let req = json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.attach", "params": params});
      send(0, wire::DATA, req.to_string().as_bytes());
      let mut early_frames = Vec::new();
-@@ -259,6 +318,7 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
+@@ -230,6 +303,9 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
+     if tty {
+         out(b"\x1b[?1004h"); // focus reports: switching back to this window makes it the active viewer
+     }
++    if visibility {
++        out(b"\x1b[?2033h");
++    }
+ 
+     let done = Arc::new(AtomicBool::new(false));
+     let ending = Arc::new(Mutex::new(None::<Value>));
+@@ -259,6 +335,7 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
      let mut detached = !tty; // a piped observer ends when its input does
      let mut asking: Option<Instant> = None;
      let mut sent = facts.clone();
@@ -390,19 +420,48 @@ index d638d08fda61ab8ad106a2070a3568c49462a32a..b43c5edcec55a513183f40ac06dae3ad
      let (mut pending, mut carry) = (early, Vec::new());
      while !done.load(Ordering::SeqCst) {
          // A sequence cut off at the end of a read waits for its rest; nothing
-@@ -308,7 +368,11 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
+@@ -307,14 +384,6 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
+                 }
              }
          }
-         if !observe && !input.is_empty() {
+-        if !observe && !input.is_empty() {
 -            send(channel, wire::DATA, &input);
+-        }
+-        if detach.is_some() {
+-            detached = true;
+-            send(channel, wire::CLOSE, &[]);
+-            break;
+-        }
+         let now = window_size();
+         if now != size && !observe {
+             size = now;
+@@ -322,11 +391,26 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
+             p.extend(now.1.to_le_bytes());
+             send(channel, wire::RESIZE, &p);
+         }
++        if !observe && !input.is_empty() {
 +            if keep_source_size {
-+                send_viewport_input(&input, &mut pasting, |kind, payload| send(channel, kind, payload));
++                send_viewport_input(&input, &mut pasting, visibility, |kind, payload| send(channel, kind, payload));
 +            } else {
 +                send(channel, wire::DATA, &input);
 +            }
-         }
-         if detach.is_some() {
-             detached = true;
++        }
++        if detach.is_some() {
++            detached = true;
++            send(channel, wire::CLOSE, &[]);
++            break;
++        }
+     }
+     if let Ok(w) = writer.lock() {
+         let _ = w.shutdown(std::net::Shutdown::Both);
+     }
+     let _ = output.join();
++    if visibility {
++        out(b"\x1b[?2033l");
++    }
+     if tty {
+         out(RESET);
+     }
 diff --git a/crates/herdr-core/src/cli.rs b/crates/herdr-core/src/cli.rs
 index 87a9e7bf072db1595ddf80621bcc7cec4e22b965..a207cf4d698a2d4419ab7f5968fcd6174827efac 100644
 --- a/crates/herdr-core/src/cli.rs
@@ -495,38 +554,41 @@ index 35cc84f337a5906c713083b5e943894d89627e01..67783b3d9efe0f323e8cda38b7117f2f
      {
          r.active_at = Instant::now();
 diff --git a/crates/herdr-core/src/runtime/tests.rs b/crates/herdr-core/src/runtime/tests.rs
-index 92d342cb1a2679d7ff1306fa6d5e78d2ed68c69f..0703d7e838f0ed2840d6e2c8c2bb1b8a0329c679 100644
+index 92d342cb1a2679d7ff1306fa6d5e78d2ed68c69f..5177903b4de2de0560fd34b37e924a3a87f5c1b5 100644
 --- a/crates/herdr-core/src/runtime/tests.rs
 +++ b/crates/herdr-core/src/runtime/tests.rs
-@@ -38,6 +38,7 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
+@@ -38,6 +38,8 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
              id,
              AttachRequest {
                  observe: false,
 +                keep_source_size: false,
++                size_visible: None,
                  resize_notifications: false,
                  history: 0,
                  size: (80, 24),
-@@ -158,6 +159,7 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
+@@ -158,6 +160,8 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
              id,
              AttachRequest {
                  observe: false,
 +                keep_source_size: false,
++                size_visible: None,
                  resize_notifications: false,
                  history: 0,
                  size: (80, 24),
-@@ -241,6 +243,7 @@ async fn keys_pressed_during_a_paste_follow_its_submit() {
+@@ -241,6 +245,8 @@ async fn keys_pressed_during_a_paste_follow_its_submit() {
              id,
              AttachRequest {
                  observe: false,
 +                keep_source_size: false,
++                size_visible: None,
                  resize_notifications: false,
                  history: 0,
                  size: (80, 24),
 diff --git a/crates/herdr-core/src/server.rs b/crates/herdr-core/src/server.rs
-index 3505629c7c913ee47825ff3ff2788fd0b273830b..41b6ef360481ada60b17189fad27d504bcd070b2 100644
+index 3505629c7c913ee47825ff3ff2788fd0b273830b..99fbb4da9243c12bc467351d3003a04e31c417f7 100644
 --- a/crates/herdr-core/src/server.rs
 +++ b/crates/herdr-core/src/server.rs
-@@ -432,6 +432,9 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
+@@ -432,7 +432,13 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
              (ch, wire::RESIZE) if payload.len() == 4 => {
                  core.viewer_resize(conn, ch, u16_at(&payload, 0), u16_at(&payload, 2))
              }
@@ -534,8 +596,12 @@ index 3505629c7c913ee47825ff3ff2788fd0b273830b..41b6ef360481ada60b17189fad27d504
 +                core.viewer_scroll(conn, ch, i32::from_le_bytes(payload.try_into().unwrap()));
 +            }
              (ch, wire::FOCUS) => core.viewer_focus(conn, ch, payload.first() == Some(&1)),
++            (ch, wire::VISIBILITY) if matches!(payload.as_slice(), [0] | [1]) => {
++                core.viewer_visibility(conn, ch, payload[0] == 1);
++            }
              (ch, wire::FACTS) => {
                  if let Ok(display) = serde_json::from_slice(&payload) {
+                     core.viewer_facts(conn, ch, display);
 diff --git a/crates/herdr-core/src/stitch.rs b/crates/herdr-core/src/stitch.rs
 index f24d462c2c3740c6d99cb65cad0dc0c3b46e6c19..7083a3fecb198b42ec4a1c6ea51b95cf1181d7cf 100644
 --- a/crates/herdr-core/src/stitch.rs
@@ -557,7 +623,7 @@ index f24d462c2c3740c6d99cb65cad0dc0c3b46e6c19..7083a3fecb198b42ec4a1c6ea51b95cf
          let capture = result?;
          let answer = capture.answer(lines);
 diff --git a/crates/herdr-core/src/viewers.rs b/crates/herdr-core/src/viewers.rs
-index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b780b5d287 100644
+index 60f86d1f785c969021e559696a68af5db97a3312..2c67125eafafee0bc6cd1187a9b53afd808eb27a 100644
 --- a/crates/herdr-core/src/viewers.rs
 +++ b/crates/herdr-core/src/viewers.rs
 @@ -6,7 +6,7 @@ use crate::relay::image_answer_wait;
@@ -569,23 +635,24 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
  use schemars::JsonSchema;
  use serde::{Deserialize, Serialize};
  use std::sync::Arc;
-@@ -32,7 +32,9 @@ pub struct Viewer {
+@@ -32,7 +32,10 @@ pub struct Viewer {
      pub conn: Arc<Conn>,
      pub channel: u32,
      pub observe: bool,
 +    viewport: Option<Viewport>,
      resize_notifications: bool,
 +    focused: bool,
++    size_visible: Option<bool>,
      repaint_pending: bool,
      size: (u16, u16),
      /// None: not active since it came back after a dropped line.
-@@ -43,6 +45,17 @@ pub struct Viewer {
+@@ -43,6 +46,17 @@ pub struct Viewer {
      answers: crate::relay::Answers,
  }
  
 +impl Viewer {
 +    fn owns_size(&self) -> bool {
-+        !self.observe && self.viewport.is_none()
++        !self.observe && (self.viewport.is_none() || self.active_at.is_some())
 +    }
 +
 +    fn request_repaint(&mut self) {
@@ -597,15 +664,16 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
  impl Display {
      /// Answer the program's color and cell-size queries with these facts.
      pub(crate) fn apply(&self, screen: &mut ghostty_vt::Terminal) {
-@@ -58,6 +71,7 @@ fn rgb(hex: &Option<String>) -> Option<Rgb> {
+@@ -58,6 +72,8 @@ fn rgb(hex: &Option<String>) -> Option<Rgb> {
  
  pub struct AttachRequest {
      pub observe: bool,
 +    pub keep_source_size: bool,
++    pub size_visible: Option<bool>,
      pub resize_notifications: bool,
      pub history: usize,
      pub size: (u16, u16),
-@@ -80,12 +94,18 @@ impl Core {
+@@ -80,24 +96,30 @@ impl Core {
              ));
          }
          let channel = conn.new_channel();
@@ -622,15 +690,17 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
 +            viewport,
              resize_notifications: req.observe && req.resize_notifications,
 +            focused: false,
++            size_visible: req.size_visible,
              repaint_pending: false,
              size: req.size,
-             active_at: (!req.resumed).then(Instant::now),
-@@ -93,11 +113,10 @@ impl Core {
+-            active_at: (!req.resumed).then(Instant::now),
++            active_at: (!req.resumed && req.size_visible.unwrap_or(!req.keep_source_size)).then(Instant::now),
+             display: req.display,
              recovering,
              answers: Default::default(),
          });
 -        if !req.observe {
-+        if !req.observe && !req.keep_source_size {
++        if !req.observe && (!req.keep_source_size || req.size_visible == Some(true)) {
              self.apply_size(&mut st, id);
          }
 -        let paint = first_paint(&st, id, req.history);
@@ -639,16 +709,16 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
          conn.with(|out| {
              out.open_paused(channel);
              if req.observe && req.resize_notifications {
-@@ -165,7 +184,7 @@ impl Core {
+@@ -165,7 +187,7 @@ impl Core {
          if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
              watchers.retain(|w| w.send(out.clone()).is_ok());
          }
 -        relay.expect_answers(viewers.get_mut(&id).into_iter().flatten().filter(|v| !v.observe).map(|v| &mut v.answers));
-+        relay.expect_answers(viewers.get_mut(&id).into_iter().flatten().filter(|v| v.owns_size()).map(|v| &mut v.answers));
++        relay.expect_answers(viewers.get_mut(&id).into_iter().flatten().filter(|v| !v.observe && v.viewport.is_none()).map(|v| &mut v.answers));
          let (replies, wait) = relay.take_replies(screen, answering(viewers.get(&id)));
          let replies = ordered_replies(gates.entry(id).or_default(), &replies);
          if let Some(link) = holder {
-@@ -186,12 +205,16 @@ impl Core {
+@@ -186,12 +208,16 @@ impl Core {
              self.save(st);
          }
          let recovered = recovered.map(|(at, paint)| {
@@ -666,20 +736,37 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
              if v.repaint_pending {
                  continue;
              }
-@@ -290,8 +313,10 @@ impl Core {
+@@ -290,11 +316,27 @@ impl Core {
          if v.observe {
              return None;
          }
 -        v.active_at = Some(Instant::now());
 -        self.apply_size(st, id);
-+        if v.owns_size() {
++        if v.owns_size() && v.size_visible != Some(false) {
 +            v.active_at = Some(Instant::now());
 +            self.apply_size(st, id);
 +        }
          Some(id)
      }
  
-@@ -303,7 +328,11 @@ impl Core {
++    pub fn viewer_visibility(&self, conn: &Arc<Conn>, channel: u32, visible: bool) {
++        let mut st = self.lock();
++        let Some((id, v)) = Self::viewer(&mut st, conn, channel) else { return };
++        if v.observe || v.size_visible == Some(visible) {
++            return;
++        }
++        v.size_visible = Some(visible);
++        if visible {
++            v.active_at = Some(Instant::now());
++            v.request_repaint();
++            self.apply_size(&mut st, id);
++        }
++    }
++
+     pub fn viewer_input(&self, conn: &Arc<Conn>, channel: u32, bytes: &[u8], automatic: bool) {
+         let mut st = self.lock();
+         let id = if automatic {
+@@ -303,7 +345,11 @@ impl Core {
              self.touch(&mut st, conn, channel, |_| {})
          };
          if let Some(id) = id {
@@ -692,7 +779,7 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
              let mut now = Vec::new();
              let mut from = 0;
              // Insert at the complete answer, before any trailing unfinished APC.
-@@ -323,7 +352,23 @@ impl Core {
+@@ -323,7 +369,23 @@ impl Core {
  
      pub fn viewer_resize(&self, conn: &Arc<Conn>, channel: u32, cols: u16, rows: u16) {
          let mut st = self.lock();
@@ -717,7 +804,7 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
      }
  
      pub fn viewer_facts(&self, conn: &Arc<Conn>, channel: u32, display: Display) {
-@@ -335,7 +380,7 @@ impl Core {
+@@ -335,7 +397,7 @@ impl Core {
          v.display.cell = display.cell.or(v.display.cell);
          let display = st.viewers[&id]
              .iter()
@@ -726,7 +813,7 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
              .max_by_key(|v| v.active_at)
              .filter(|v| Arc::ptr_eq(&v.conn, conn) && v.channel == channel)
              .map(|v| v.display.clone());
-@@ -348,12 +393,20 @@ impl Core {
+@@ -348,12 +410,20 @@ impl Core {
      pub fn viewer_focus(&self, conn: &Arc<Conn>, channel: u32, focused: bool) {
          let mut st = self.lock();
          let id = if focused {
@@ -751,7 +838,7 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
              && let Some(link) = st.link(id)
          {
              link.input(id, if focused { b"\x1b[I" } else { b"\x1b[O" });
-@@ -366,26 +419,33 @@ impl Core {
+@@ -366,26 +436,33 @@ impl Core {
          self.unsubscribe(&mut st, conn, channel);
          let mut touched = Vec::new();
          for (id, vs) in st.viewers.iter_mut() {
@@ -794,7 +881,7 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
          let (cols, rows) = leader.map_or_else(|| self.headless(), |v| v.size);
          let display = leader.map(|v| v.display.clone());
          if !st.screens.contains_key(&id) {
-@@ -403,9 +463,13 @@ impl Core {
+@@ -403,9 +480,13 @@ impl Core {
              link.send(&proto::json_frame(proto::RESIZE, id, &proto::Size { cols, rows }));
          }
          let size = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
@@ -811,7 +898,7 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
          }
          self.save_soon();
          self.emit(st, "size", id, serde_json::json!({"cols": cols, "rows": rows}));
-@@ -416,26 +480,56 @@ impl Core {
+@@ -416,26 +497,56 @@ impl Core {
          let mut st = self.lock();
          let ids: Vec<u32> = st.viewers.keys().copied().collect();
          for id in ids {
@@ -880,16 +967,16 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
          }
      }
  
-@@ -475,7 +569,7 @@ fn ordered_replies(gate: &mut crate::input::Gate, replies: &[u8]) -> Vec<u8> {
+@@ -475,7 +586,7 @@ fn ordered_replies(gate: &mut crate::input::Gate, replies: &[u8]) -> Vec<u8> {
  
  /// Whether a viewer could answer an image: observers' replies never reach the program.
  fn answering(viewers: Option<&Vec<Viewer>>) -> bool {
 -    viewers.is_some_and(|vs| vs.iter().any(|v| !v.observe))
-+    viewers.is_some_and(|vs| vs.iter().any(Viewer::owns_size))
++    viewers.is_some_and(|vs| vs.iter().any(|v| !v.observe && v.viewport.is_none()))
  }
  
  /// The screen, then the latest 7501 report of every record and whether the
-@@ -486,18 +580,17 @@ pub(crate) fn first_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
+@@ -486,18 +597,17 @@ pub(crate) fn first_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
      #[cfg(test)]
      tests::PAINTS.with(|n| n.set(n.get() + 1));
      let screen = &st.screens[&id];
@@ -911,28 +998,32 @@ index 60f86d1f785c969021e559696a68af5db97a3312..bf86bb6789147dc20f0748bf295e83b7
      let root = t.status.iter().map(|s| ("", s));
      for (rid, status) in root.chain(t.records.iter().map(|(k, s)| (k.as_str(), s))) {
 diff --git a/crates/herdr-core/src/viewers/tests.rs b/crates/herdr-core/src/viewers/tests.rs
-index 46c09771960a0c6f4709b8955bf36a6c1a5d2d42..0d0c15fa5180064e7685a27e80676bb09c5cabf7 100644
+index 46c09771960a0c6f4709b8955bf36a6c1a5d2d42..be39baad22ae9e632a339b206fcadc80babc0597 100644
 --- a/crates/herdr-core/src/viewers/tests.rs
 +++ b/crates/herdr-core/src/viewers/tests.rs
-@@ -32,6 +32,7 @@ fn resize_drags_serialize_nothing_without_observers_and_only_latest_when_stalled
+@@ -32,6 +32,8 @@ fn resize_drags_serialize_nothing_without_observers_and_only_latest_when_stalled
      let leader = Arc::new(Conn::default());
      let request = |observe, resize_notifications| AttachRequest {
          observe,
 +        keep_source_size: false,
++        size_visible: None,
          resize_notifications,
          history: 0,
          size: (80, 24),
 diff --git a/crates/herdr-core/src/wire.rs b/crates/herdr-core/src/wire.rs
-index ae392f41067b7b7d8abed682cc3f9c9fdb8ff2ba..edd4b258dc49d69decbf43fe4f59e94b9f00f015 100644
+index ae392f41067b7b7d8abed682cc3f9c9fdb8ff2ba..9dcb224d62af2d7faa6bcb6acf0bd875cd398071 100644
 --- a/crates/herdr-core/src/wire.rs
 +++ b/crates/herdr-core/src/wire.rs
-@@ -21,6 +21,9 @@ pub const FOCUS: u8 = 4;
+@@ -21,6 +21,12 @@ pub const FOCUS: u8 = 4;
  pub const FACTS: u8 = 5;
  /// Viewer → core: terminal-generated replies, not human activity.
  pub const AUTOMATIC_INPUT: u8 = 6;
 +/// Viewer → core: i32 LE，镜像历史向上移动的行数。
 +pub const SCROLL: u8 = 7;
++/// Viewer → core: 1 在前台显示，0 已隐藏。
++pub const VISIBILITY: u8 = 8;
 +pub const VIEWPORT_FEATURE: &str = "keep_source_size_viewport";
++pub const VIEWPORT_VISIBILITY_FEATURE: &str = "viewport_visibility";
  
  /// Credit a stream starts with before the viewer acknowledges anything.
  pub const WINDOW: usize = 256 * 1024;
@@ -949,7 +1040,7 @@ index 71c3770d6a1f32df6042e4f4e9e7a0166d314d67..79aaacf1fd5e0ef886f8a7da25201015
    -h, --help               Print help
  ```
 diff --git a/schema/hc.openrpc.json b/schema/hc.openrpc.json
-index a670005d2d90a52dbc9d47181a9a8c3406b4b8ab..a94ebb35fda122ff2dfa9ad9a9dfadc4df5c8f64 100644
+index a670005d2d90a52dbc9d47181a9a8c3406b4b8ab..4691bc2f04a0ba92b872758088e0f7c8e76aeffa 100644
 --- a/schema/hc.openrpc.json
 +++ b/schema/hc.openrpc.json
 @@ -8,7 +8,7 @@
@@ -957,7 +1048,7 @@ index a670005d2d90a52dbc9d47181a9a8c3406b4b8ab..a94ebb35fda122ff2dfa9ad9a9dfadc4
            },
            "channel": {
 -            "description": "Stream channel: first paint, then live bytes. Send keys as DATA on it;\nRESIZE, FOCUS, FACTS, CREDIT and CLOSE frames control it.",
-+            "description": "Stream channel for terminal output. Send keys as DATA and use RESIZE,\nFOCUS, FACTS, CREDIT and CLOSE to control the stream. With keep_source_size,\nSCROLL moves through the viewer's history.",
++            "description": "Stream channel for terminal output. Send keys as DATA and use RESIZE,\nFOCUS, VISIBILITY, FACTS, CREDIT and CLOSE to control the stream. With keep_source_size,\nSCROLL moves through the viewer's history.",
              "format": "uint32",
              "minimum": 0,
              "type": "integer"
@@ -978,3 +1069,23 @@ index a670005d2d90a52dbc9d47181a9a8c3406b4b8ab..a94ebb35fda122ff2dfa9ad9a9dfadc4
          {
            "description": "Watch only: never type or resize.",
            "name": "observe",
+@@ -2543,6 +2553,19 @@
+             "type": "integer"
+           }
+         },
++        {
++          "description": "当前窗格是否在前台。省略时沿用普通连接的尺寸控制规则。",
++          "name": "size_visible",
++          "required": false,
++          "schema": {
++            "default": null,
++            "description": "当前窗格是否在前台。省略时沿用普通连接的尺寸控制规则。",
++            "type": [
++              "boolean",
++              "null"
++            ]
++          }
++        },
+         {
+           "description": "The terminal: `t7`, a name, or `machine/t7`.",
+           "name": "terminal",

@@ -9,7 +9,7 @@
 
 ## 工作方式
 
-一个本地同步服务（`plugin/bin/sync.js`）读取两端布局，维护共享映射并抑制重复创建。终端程序只在创建它的一端运行，另一端是镜像视图：App → TUI 由 Core 按 TUI 窗格的行列数投影视口，TUI → App 由 `herdr terminal session observe --live` 送出带光标的 ANSI 帧。输入、滚轮和焦点事件按方向回送到源终端。
+一个本地同步服务（`plugin/bin/sync.js`）读取两端布局、维护共享映射并抑制重复创建。App → TUI 使用 Core 的独立视口，TUI → App 使用 `herdr terminal session observe --live`。两个方向都按前台窗格尺寸渲染，并把输入送回源终端。滚动位置由各视图独立维护。
 
 ## 功能
 
@@ -17,7 +17,7 @@
 - **终端身份**：App 镜像标签显示源终端的前台程序名（`bash`、`pi` 等），来自 TUI 的 `pane.process_info`；手动命名的标签和 Agent 名称保持不变。
 - **右键转发**：镜像界面右键打开 App 菜单，**Send right-clicks to pane** 开启后，右键按下、拖拽、松开转发给源程序；源程序未开启鼠标上报时该选项不生效。Shift + 右键始终打开 App 菜单。
 - **独立滚动**：滚轮、Page Up、Page Down 只改变当前镜像的视口位置，源终端保持原位，回到底部即恢复跟随。左键拖选由 App 处理。
-- **可见窗格尺寸**：App 在前台时，每个可见的 TUI 镜像按自己的窗格尺寸持续渲染。拖动分隔线时重新测量，隐藏窗格保留上次的有效尺寸。切回 TUI 后，TUI 当前可见的窗格恢复自己的布局尺寸。
+- **可见窗格尺寸**：切换到 App 或 TUI 后，该前端的每个可见窗格用自己的行列数调整源终端。拖动分隔线会重新测量尺寸，切换键盘焦点时同一标签下的其他可见窗格继续使用各自的尺寸。
 - **Agent 状态**：App 的 Agents 列表使用源终端的 Agent 名称与状态，同步服务订阅 TUI 状态事件并经 `agents.sock` 推送，布局查询在独立线程运行。
 
 ## 目录结构
@@ -158,7 +158,7 @@ herdr plugin link --enabled "$PWD/plugin"
 - **手动连接**：TUI 用 `hc: attach a terminal` 选终端，App 用命令面板的「连接 TUI 终端」；App 入口支持空窗口。
 - **右键**：镜像中右键打开 App 菜单，选择 **Send right-clicks to pane** 后右键事件转发给源程序。设置按终端保存在 `herdr.right-click` 标签。Shift + 右键始终打开 App 菜单。
 - **选中与滚动**：左键拖选、滚轮、Page Up、Page Down 作用于当前镜像；源终端不受影响。
-- **尺寸**：打开 App 标签就会调整其中所有可见镜像的源终端尺寸。点选窗格只改变键盘焦点。App 的 Agents 页面也使用实际显示的窗格尺寸。
+- **尺寸**：切到对应前端和标签后，其中所有可见镜像都会调整源终端尺寸。App 的 Agents 页面使用实际显示的窗格尺寸。
 - **Agents**：App 的 Agents 列表显示源终端的 Agent 名称与状态，终端在两端之间移动后仍按终端 ID 对应。
 
 ## 故障排查

@@ -1,8 +1,17 @@
 diff --git a/crates/ghostty-vt/src/bindings.rs b/crates/ghostty-vt/src/bindings.rs
-index 33443aca44c072c5b39721b904be962ca37f0f3f..6b545f15dfb05ea1cde0335d0d76e217aa27445b 100644
+index 33443aca44c072c5b39721b904be962ca37f0f3f..d9cdb332c8fdb51ffac25d07b02772153a2d3d6b 100644
 --- a/crates/ghostty-vt/src/bindings.rs
 +++ b/crates/ghostty-vt/src/bindings.rs
-@@ -3881,6 +3881,11 @@ unsafe extern "C" {
+@@ -3207,6 +3207,8 @@ pub const GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_PRESERVE_PNG:
+ #[doc = " Optional synchronous GhosttyKittyImageSnapshotFileFn; NULL disables."]
+ pub const GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_SNAPSHOT_FILE:
+     GhosttyTerminalOption = 41;
++#[doc = " Whether the terminal is visible. Input type: bool*."]
++pub const GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_VISIBLE: GhosttyTerminalOption = 42;
+ #[doc = " Optional synchronous GhosttyKittyImageSnapshotFileFn; NULL disables."]
+ pub const GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_MAX_VALUE: GhosttyTerminalOption = 2147483647;
+ #[doc = " Terminal option identifiers.\n\n These values are used with ghostty_terminal_set() to configure\n terminal callbacks and associated state.\n\n @ingroup terminal"]
+@@ -3881,6 +3883,11 @@ unsafe extern "C" {
          state: GhosttyRenderState,
          terminal: GhosttyTerminal,
      ) -> GhosttyResult;
@@ -15,10 +24,28 @@ index 33443aca44c072c5b39721b904be962ca37f0f3f..6b545f15dfb05ea1cde0335d0d76e217
  unsafe extern "C" {
      #[doc = " Begin an update of a render state instance from a terminal.\n\n Every begin must be completed with a ghostty_render_state_end_update call\n before the render state is read.\n\n This two-phase structure exists for callers that synchronize access to the\n terminal state (e.g. with a lock shared with an IO thread): only this\n function requires terminal access, so a caller can hold its lock for this\n call only and then call ghostty_render_state_end_update after releasing\n it. The end phase exclusively reads and writes memory owned by the render\n state, so it is safe to call while the terminal is being modified.\n\n Work that doesn't require terminal access may be deferred to the end phase\n to keep this call (and therefore lock hold time) as short as possible.\n Callers must treat the render state as incomplete until\n ghostty_render_state_end_update is called.\n\n This consumes terminal/screen dirty state in the same way as the internal\n render state update path.\n\n @param state The render state handle (NULL returns GHOSTTY_INVALID_VALUE)\n @param terminal The terminal handle to read from (NULL returns GHOSTTY_INVALID_VALUE)\n @return GHOSTTY_SUCCESS on success, GHOSTTY_INVALID_VALUE if `state` or\n `terminal` is NULL, GHOSTTY_OUT_OF_MEMORY if updating the state requires\n allocation and that allocation fails\n\n @ingroup render"]
 diff --git a/crates/ghostty-vt/src/lib.rs b/crates/ghostty-vt/src/lib.rs
-index 4bf36754b64e6082f05915d19e7ca3e2ec6c2be7..a7743f9d759dd26dc0b05eb92193d010899798c2 100644
+index 4bf36754b64e6082f05915d19e7ca3e2ec6c2be7..1f90ef91d9cfd463bc1cf0e665e14d1a012cca91 100644
 --- a/crates/ghostty-vt/src/lib.rs
 +++ b/crates/ghostty-vt/src/lib.rs
-@@ -1757,6 +1757,10 @@ impl Terminal {
+@@ -1173,6 +1173,17 @@ impl Terminal {
+         mem::take(&mut self.callback_state.clipboard_writes)
+     }
+ 
++    pub fn set_visible(&mut self, visible: bool) -> Result<(), Error> {
++        unsafe {
++            ffi::ghostty_terminal_set(
++                self.raw,
++                ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_VISIBLE,
++                (&visible as *const bool).cast(),
++            )
++            .into_result()
++        }
++    }
++
+     pub fn mode_get(&self, mode: u16) -> Result<bool, Error> {
+         let mut config = ffi::GhosttyTerminalModeConfig { mode, value: false };
+         unsafe {
+@@ -1757,6 +1768,10 @@ impl Terminal {
          self.get_u16(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_Y)
      }
  
@@ -29,7 +56,7 @@ index 4bf36754b64e6082f05915d19e7ca3e2ec6c2be7..a7743f9d759dd26dc0b05eb92193d010
      pub fn effective_foreground_color(&self) -> Result<Option<RgbColor>, Error> {
          self.get_optional_rgb_color(TERMINAL_DATA_COLOR_FOREGROUND)
      }
-@@ -2900,6 +2904,11 @@ impl RenderState {
+@@ -2900,6 +2915,11 @@ impl RenderState {
          unsafe { ffi::ghostty_render_state_update(self.raw, terminal.raw()).into_result() }
      }
  
@@ -268,7 +295,7 @@ index 2cc7784b10aed5e62e8cefcccc28b7d710f94309..47b812358647a7b09f759818de64cb57
      }
  }
 diff --git a/src/pane.rs b/src/pane.rs
-index f80baeb82a158e7b2b1f1bc74a2bde62403678e4..6497fd6fde1ec819f990494e6f82307ffa5507ca 100644
+index f80baeb82a158e7b2b1f1bc74a2bde62403678e4..cdd7c0e9ee8ac9ea3b27442cfea82a52a431c252 100644
 --- a/src/pane.rs
 +++ b/src/pane.rs
 @@ -3587,6 +3587,16 @@ impl PaneRuntime {
@@ -288,8 +315,23 @@ index f80baeb82a158e7b2b1f1bc74a2bde62403678e4..6497fd6fde1ec819f990494e6f82307f
      pub(crate) fn collect_dirty_patch_snapshot(
          &self,
          area_width: u16,
+@@ -3715,6 +3725,14 @@ impl PaneRuntime {
+         Bytes::from(payload)
+     }
+ 
++    pub(crate) fn set_visible(&self, visible: bool) {
++        for response in self.terminal.set_visible(visible) {
++            if let Err(err) = self.try_send_bytes(response) {
++                warn!(%err, "failed to forward terminal visibility");
++            }
++        }
++    }
++
+     pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {
+         if !self.focus_reporting_enabled() {
+             return false;
 diff --git a/src/pane/terminal.rs b/src/pane/terminal.rs
-index d4b7ef575bd96f71a29f231127a8d693be5dd7b6..c627ca68eaa57987b6f1749b8eeb381377d3ecaf 100644
+index d4b7ef575bd96f71a29f231127a8d693be5dd7b6..006463d95c5e347004bdf1e29c7dc78cb77112b9 100644
 --- a/src/pane/terminal.rs
 +++ b/src/pane/terminal.rs
 @@ -203,6 +203,7 @@ pub(crate) struct GhosttyPaneCore {
@@ -300,7 +342,18 @@ index d4b7ef575bd96f71a29f231127a8d693be5dd7b6..c627ca68eaa57987b6f1749b8eeb3813
      pub kitty_keyboard: KittyKeyboardTracker,
      pub initial_default_foreground: Option<crate::ghostty::RgbColor>,
      pub initial_default_background: Option<crate::ghostty::RgbColor>,
-@@ -548,6 +549,16 @@ impl PaneTerminal {
+@@ -240,6 +241,10 @@ impl PaneTerminal {
+             .process_pty_bytes(pane_id, shell_pid, bytes, response_writer)
+     }
+ 
++    pub(crate) fn set_visible(&self, visible: bool) -> Vec<Bytes> {
++        self.ghostty.set_visible(visible)
++    }
++
+     pub fn resize(
+         &self,
+         rows: u16,
+@@ -548,6 +553,16 @@ impl PaneTerminal {
          self.ghostty.render(frame, area, show_cursor);
      }
  
@@ -317,7 +370,15 @@ index d4b7ef575bd96f71a29f231127a8d693be5dd7b6..c627ca68eaa57987b6f1749b8eeb3813
      pub fn collect_dirty_patch(
          &self,
          area_width: u16,
-@@ -1189,6 +1200,7 @@ impl GhosttyPaneTerminal {
+@@ -1155,6 +1170,7 @@ impl GhosttyPaneTerminal {
+         mut terminal: crate::ghostty::Terminal,
+         _response_writer: mpsc::Sender<Bytes>,
+     ) -> std::io::Result<Self> {
++        terminal.set_visible(false).map_err(|err| std::io::Error::other(err.to_string()))?;
+         let pending_pty_responses = Arc::new(Mutex::new(Vec::new()));
+         let callback_responses = pending_pty_responses.clone();
+         terminal
+@@ -1189,6 +1205,7 @@ impl GhosttyPaneTerminal {
                  #[cfg(windows)]
                  recent_fallback: windows_recent_fallback::Cache::default(),
                  render_state,
@@ -325,7 +386,22 @@ index d4b7ef575bd96f71a29f231127a8d693be5dd7b6..c627ca68eaa57987b6f1749b8eeb3813
                  kitty_keyboard: KittyKeyboardTracker::default(),
                  initial_default_foreground,
                  initial_default_background,
-@@ -2358,12 +2370,53 @@ impl GhosttyPaneTerminal {
+@@ -1871,6 +1888,14 @@ impl GhosttyPaneTerminal {
+         })
+     }
+ 
++    fn set_visible(&self, visible: bool) -> Vec<Bytes> {
++        let Ok(mut core) = self.core.lock() else { return Vec::new() };
++        if let Err(err) = core.terminal.set_visible(visible) {
++            warn!(%err, "failed to set terminal visibility");
++        }
++        self.drain_pending_pty_responses()
++    }
++
+     pub fn sgr_pixel_mouse_enabled(&self) -> bool {
+         self.mode_enabled(crate::ghostty::MODE_MOUSE_SGR_PIXELS)
+     }
+@@ -2358,12 +2383,53 @@ impl GhosttyPaneTerminal {
          let Ok(mut core) = self.core.lock() else {
              return;
          };
@@ -380,7 +456,7 @@ index d4b7ef575bd96f71a29f231127a8d693be5dd7b6..c627ca68eaa57987b6f1749b8eeb3813
          }
          let host_theme = core.host_terminal_theme;
          let initial_default_foreground = core.initial_default_foreground;
-@@ -2371,12 +2424,28 @@ impl GhosttyPaneTerminal {
+@@ -2371,12 +2437,28 @@ impl GhosttyPaneTerminal {
          let GhosttyPaneCore {
              terminal,
              render_state,
@@ -413,7 +489,7 @@ index d4b7ef575bd96f71a29f231127a8d693be5dd7b6..c627ca68eaa57987b6f1749b8eeb3813
          let colors = render_state.colors().ok();
          let default_bg = colors
              .and_then(|c| ghostty_default_bg(c.background, host_theme, initial_default_background));
-@@ -2389,20 +2458,14 @@ impl GhosttyPaneTerminal {
+@@ -2389,20 +2471,14 @@ impl GhosttyPaneTerminal {
              .and_then(|(colors, default)| PaletteOverrides::new(&colors.palette, &default));
          let hide_kitty_placeholders = crate::kitty_graphics::is_enabled();
  
@@ -440,7 +516,7 @@ index d4b7ef575bd96f71a29f231127a8d693be5dd7b6..c627ca68eaa57987b6f1749b8eeb3813
              let mut grapheme_bytes = Vec::new();
              let mut symbol_scratch = String::new();
              let mut y = 0u16;
-@@ -2411,6 +2474,9 @@ impl GhosttyPaneTerminal {
+@@ -2411,6 +2487,9 @@ impl GhosttyPaneTerminal {
                      Ok(cells) => cells,
                      Err(_) => break,
                  };
@@ -450,7 +526,7 @@ index d4b7ef575bd96f71a29f231127a8d693be5dd7b6..c627ca68eaa57987b6f1749b8eeb3813
                  let mut x = 0u16;
                  while x < area.width && cells.next() {
                      let basic = cells.basic_data().unwrap_or_default();
-@@ -2439,7 +2505,13 @@ impl GhosttyPaneTerminal {
+@@ -2439,7 +2518,13 @@ impl GhosttyPaneTerminal {
                      };
                      let cell = &mut buf[(area.x + x, area.y + y)];
                      cell.reset();
@@ -465,7 +541,7 @@ index d4b7ef575bd96f71a29f231127a8d693be5dd7b6..c627ca68eaa57987b6f1749b8eeb3813
                      cell.set_style(style);
                      x += 1;
                  }
-@@ -2459,18 +2531,17 @@ impl GhosttyPaneTerminal {
+@@ -2459,18 +2544,17 @@ impl GhosttyPaneTerminal {
              }
          }
  
@@ -633,10 +709,18 @@ index 65e875b82605a72b6654037d241ec275cc271f36..37e98b879c51e69690d6fc1bd9127f47
              _ => None,
          })
 diff --git a/src/server/headless.rs b/src/server/headless.rs
-index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad070f8ec9f 100644
+index cb2c61964024ed3920b81943998dc03f3e527d0c..c51f75fbc94c11c9e3a9807d2120dc78dfb95fb5 100644
 --- a/src/server/headless.rs
 +++ b/src/server/headless.rs
-@@ -228,7 +228,7 @@ pub struct HeadlessServer {
+@@ -210,6 +210,7 @@ pub struct HeadlessServer {
+     foreground_client_id: Option<u64>,
+     /// Ephemeral shell connection controlling PTY geometry for each stable tab id.
+     tab_geometry_controllers: HashMap<String, u64>,
++    visible_terminals: HashSet<crate::terminal::TerminalId>,
+     /// Stable tab id whose viewers may see and interact with the one terminal popup.
+     popup_owner_tab_id: Option<String>,
+     /// Process-local identity used to reject shell replacements from an earlier server boot.
+@@ -228,7 +229,7 @@ pub struct HeadlessServer {
      server_config_diagnostic: Option<String>,
      /// Server config warning with keybinding diagnostics removed for local-keybinding clients.
      server_config_diagnostic_without_keybindings: Option<String>,
@@ -645,7 +729,15 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad0
      terminal_attach_owners: HashMap<String, u64>,
      /// Deferred application-history reads currently driving alternate-screen viewports.
      pending_alt_screen_reads: Vec<crate::server::alt_screen_read::PendingAltScreenRead>,
-@@ -969,14 +969,8 @@ impl HeadlessServer {
+@@ -365,6 +366,7 @@ impl HeadlessServer {
+             next_client_id: 1,
+             foreground_client_id: None,
+             tab_geometry_controllers: HashMap::new(),
++            visible_terminals: HashSet::new(),
+             popup_owner_tab_id: None,
+             client_shell_boot_id: format!(
+                 "{}-{}",
+@@ -969,14 +971,8 @@ impl HeadlessServer {
              let held_inputs = removed.drain_shell_held_inputs();
              self.release_client_shell_inputs(client_id, held_inputs);
              crate::server::clipboard_image::remove_files(removed.staged_clipboard_files);
@@ -662,7 +754,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad0
              }
          }
          if should_release_focus {
-@@ -1027,14 +1021,30 @@ impl HeadlessServer {
+@@ -1027,14 +1023,30 @@ impl HeadlessServer {
  
      fn remove_client_and_resize_if_needed(&mut self, client_id: u64) {
          let restore_shell_controller = self.clients.get(&client_id).and_then(|client| {
@@ -697,7 +789,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad0
          } else {
              self.resize_tabs_for_only_shell_client(true);
          }
-@@ -1301,7 +1311,7 @@ impl HeadlessServer {
+@@ -1301,7 +1313,7 @@ impl HeadlessServer {
          Some(terminal_id)
      }
  
@@ -706,7 +798,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad0
          let Some(terminal_id) = self.resolve_terminal_session_target(client_id, &target, "observe")
          else {
              return false;
-@@ -1314,6 +1324,7 @@ impl HeadlessServer {
+@@ -1314,6 +1326,7 @@ impl HeadlessServer {
          let (cols, rows) = client.terminal_size;
          client.mode = ClientConnectionMode::TerminalObserve {
              terminal_id: terminal_id.clone(),
@@ -714,7 +806,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad0
          };
          client.render_state.reset_baseline();
          client.last_activity = stamp;
-@@ -1326,6 +1337,47 @@ impl HeadlessServer {
+@@ -1326,6 +1339,47 @@ impl HeadlessServer {
          true
      }
  
@@ -762,7 +854,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad0
      fn control_terminal_client(&mut self, client_id: u64, target: String, takeover: bool) -> bool {
          let Some(terminal_id) = self.resolve_terminal_session_target(client_id, &target, "control")
          else {
-@@ -1345,14 +1397,25 @@ impl HeadlessServer {
+@@ -1345,14 +1399,25 @@ impl HeadlessServer {
          row: Option<u16>,
          modifiers: u8,
      ) -> bool {
@@ -794,7 +886,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad0
              return false;
          };
  
-@@ -1379,17 +1442,24 @@ impl HeadlessServer {
+@@ -1379,17 +1444,24 @@ impl HeadlessServer {
          let Some(client) = self.clients.get(&client_id) else {
              return false;
          };
@@ -823,7 +915,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad0
          let Some(position) = terminal_attach_mouse_position(
              runtime,
              terminal_size,
-@@ -1784,7 +1854,13 @@ impl HeadlessServer {
+@@ -1784,7 +1856,13 @@ impl HeadlessServer {
              return false;
          }
  
@@ -838,7 +930,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad0
              if existing_owner != client_id && !takeover {
                  self.send_to_client(
                      client_id,
-@@ -2053,7 +2129,21 @@ impl HeadlessServer {
+@@ -2053,7 +2131,21 @@ impl HeadlessServer {
                  takeover,
              } => self.attach_terminal_client(client_id, terminal_id, takeover),
              ServerEvent::ClientObserveTerminal { client_id, target } => {
@@ -861,7 +953,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad0
              }
              ServerEvent::ClientControlTerminal {
                  client_id,
-@@ -2184,47 +2274,26 @@ impl HeadlessServer {
+@@ -2184,47 +2276,26 @@ impl HeadlessServer {
                      height_px: cell_height_px,
                  };
                  let pixel_mouse = pixel_mouse && observed.is_known();
@@ -926,7 +1018,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad0
              }
              ServerEvent::ClientShellResize {
                  client_id,
-@@ -2284,6 +2353,12 @@ impl HeadlessServer {
+@@ -2284,6 +2355,12 @@ impl HeadlessServer {
                  let Some(client) = self.clients.get(&client_id) else {
                      return false;
                  };
@@ -996,7 +1088,7 @@ index 31b39be2e2f0efa53d77521527a44203b8feb4d9..88177564d0b4cbf920768647755b7203
  
      pub(super) fn claim_unowned_shell_tab_geometry(
 diff --git a/src/server/headless/render.rs b/src/server/headless/render.rs
-index aa075a956eb48df886b7fea90208851a48c8822e..d76f7c23149fb0405f8afcf5aa287cc27dc12558 100644
+index aa075a956eb48df886b7fea90208851a48c8822e..8e0555ffa4af0b189e6e458d0c5814ff5e36e042 100644
 --- a/src/server/headless/render.rs
 +++ b/src/server/headless/render.rs
 @@ -134,8 +134,13 @@ impl HeadlessServer {
@@ -1014,7 +1106,56 @@ index aa075a956eb48df886b7fea90208851a48c8822e..d76f7c23149fb0405f8afcf5aa287cc2
              })
              .collect::<Vec<_>>();
  
-@@ -356,7 +361,7 @@ impl HeadlessServer {
+@@ -291,9 +296,10 @@ impl HeadlessServer {
+         needs_full_render || needs_graphics_render || self.app.render_dirty.has_immediate_work()
+     }
+ 
+-    pub(super) fn sync_immediate_pty_sources(&self) {
++    pub(super) fn sync_immediate_pty_sources(&mut self) {
+         let (has_app_target, direct_terminal_targets) = self.pty_render_targets();
+         let mut pane_ids = HashSet::new();
++        let mut visible = HashSet::new();
+         if has_app_target {
+             for (&client_id, client) in &self.clients {
+                 if !client.is_active_shell_client() || client.writer.is_none() {
+@@ -311,14 +317,19 @@ impl HeadlessServer {
+                 else {
+                     continue;
+                 };
+-                if tab.zoomed {
+-                    pane_ids.insert(tab.layout.focused());
+-                } else {
+-                    pane_ids.extend(tab.layout.pane_ids());
++                let panes = if tab.zoomed { vec![tab.layout.focused()] } else { tab.layout.pane_ids() };
++                let focused = client.outer_terminal_focus.unwrap_or(self.foreground_client_id == Some(client_id));
++                if focused {
++                    let workspace = &self.app.state.workspaces[target.workspace_index];
++                    visible.extend(panes.iter().filter_map(|&pane| workspace.terminal_id(pane)).cloned());
+                 }
++                pane_ids.extend(panes);
+                 if self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id) {
+                     if let Some(popup) = &self.app.state.popup_pane {
+                         pane_ids.insert(popup.pane_id);
++                        if focused {
++                            visible.insert(popup.terminal_id.clone());
++                        }
+                     }
+                 }
+             }
+@@ -340,6 +351,12 @@ impl HeadlessServer {
+             }
+         }
+         self.app.render_dirty.set_immediate_pty_sources(pane_ids);
++        for id in self.visible_terminals.symmetric_difference(&visible) {
++            if let Some(runtime) = self.app.terminal_runtimes.get(id) {
++                runtime.set_visible(visible.contains(id));
++            }
++        }
++        self.visible_terminals = visible;
+     }
+ 
+     fn pty_render_targets(&self) -> (bool, HashSet<&str>) {
+@@ -356,7 +373,7 @@ impl HeadlessServer {
                  }
                  ClientConnectionMode::ClientShell => {}
                  ClientConnectionMode::TerminalAttach { terminal_id }
@@ -1023,7 +1164,7 @@ index aa075a956eb48df886b7fea90208851a48c8822e..d76f7c23149fb0405f8afcf5aa287cc2
                      direct_terminal_targets.insert(terminal_id.as_str());
                  }
                  ClientConnectionMode::TerminalPending => {}
-@@ -735,6 +740,10 @@ impl HeadlessServer {
+@@ -735,6 +752,10 @@ impl HeadlessServer {
                  }
              }
              let mut surface_parts = None;
@@ -1034,7 +1175,7 @@ index aa075a956eb48df886b7fea90208851a48c8822e..d76f7c23149fb0405f8afcf5aa287cc2
              let frame = match mode {
                  ClientConnectionMode::ClientShell => {
                      let crate::server::client_shell::RenderedPaneSurface {
-@@ -758,7 +767,7 @@ impl HeadlessServer {
+@@ -758,7 +779,7 @@ impl HeadlessServer {
                  }
                  ClientConnectionMode::TerminalPending => continue,
                  ClientConnectionMode::TerminalAttach { terminal_id }
@@ -1043,7 +1184,7 @@ index aa075a956eb48df886b7fea90208851a48c8822e..d76f7c23149fb0405f8afcf5aa287cc2
                      let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) else {
                          self.send_to_client(
                              client_id,
-@@ -779,14 +788,21 @@ impl HeadlessServer {
+@@ -779,14 +800,21 @@ impl HeadlessServer {
                          continue;
                      }
                      let render_started = crate::render_prof::timer();
@@ -1068,7 +1209,7 @@ index aa075a956eb48df886b7fea90208851a48c8822e..d76f7c23149fb0405f8afcf5aa287cc2
                      crate::render_prof::duration_since(
                          "full_render.visible_hyperlinks",
                          hyperlinks_started,
-@@ -829,6 +845,9 @@ impl HeadlessServer {
+@@ -829,6 +857,9 @@ impl HeadlessServer {
              let Some(client) = self.clients.get_mut(&client_id) else {
                  continue;
              };
@@ -1079,10 +1220,18 @@ index aa075a956eb48df886b7fea90208851a48c8822e..d76f7c23149fb0405f8afcf5aa287cc2
                  crate::render_prof::event("full_render.writer_missing");
                  continue;
 diff --git a/src/server/headless/tests/mod.rs b/src/server/headless/tests/mod.rs
-index 3ab7ec0fd6c991565c39f0690b333a2d6e842ec0..3c2c32a5d256b3d6b42f1688eb4c73e3957fa1f6 100644
+index 3ab7ec0fd6c991565c39f0690b333a2d6e842ec0..54b9ff879e7d102c37f5e666d68f6a791dc493c3 100644
 --- a/src/server/headless/tests/mod.rs
 +++ b/src/server/headless/tests/mod.rs
-@@ -4472,7 +4472,7 @@ fn direct_terminal_observer_keeps_hidden_pty_source_renderable_with_client_shell
+@@ -115,6 +115,7 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
+         next_client_id: 1,
+         foreground_client_id: None,
+         tab_geometry_controllers: HashMap::new(),
++        visible_terminals: HashSet::new(),
+         popup_owner_tab_id: None,
+         client_shell_boot_id: "test-boot".into(),
+         sent_window_title: None,
+@@ -4472,7 +4473,7 @@ fn direct_terminal_observer_keeps_hidden_pty_source_renderable_with_client_shell
      server.clients.insert(
          2,
          ClientConnection::new_with_mode(
@@ -1091,7 +1240,7 @@ index 3ab7ec0fd6c991565c39f0690b333a2d6e842ec0..3c2c32a5d256b3d6b42f1688eb4c73e3
              (80, 24),
              crate::kitty_graphics::HostCellSize::default(),
              2,
-@@ -4501,7 +4501,7 @@ fn terminal_observe_resolves_public_pane_id() {
+@@ -4501,7 +4502,7 @@ fn terminal_observe_resolves_public_pane_id() {
  
          assert!(matches!(
              server.clients.get(&7).map(|client| &client.mode),
@@ -1100,7 +1249,7 @@ index 3ab7ec0fd6c991565c39f0690b333a2d6e842ec0..3c2c32a5d256b3d6b42f1688eb4c73e3
                  if observed == &terminal_id.to_string()
          ));
      });
-@@ -4675,7 +4675,7 @@ fn terminal_observe_can_coexist_with_terminal_control() {
+@@ -4675,7 +4676,7 @@ fn terminal_observe_can_coexist_with_terminal_control() {
          );
          assert!(matches!(
              server.clients.get(&8).map(|client| &client.mode),
@@ -1148,7 +1297,7 @@ index aa1bbabe4f91926140a8f90974a2cf8b04aa2f9d..d851c4bfa437ee4bdc449920336bcd3a
          .then(|| runtime.cursor_state(area, true))
          .flatten()
 diff --git a/src/terminal/runtime.rs b/src/terminal/runtime.rs
-index 23b61da26a7ade005ac6263e87b2becdebd225d2..ce891f3b380175189bd1a9a76c62789abec3b0a9 100644
+index 23b61da26a7ade005ac6263e87b2becdebd225d2..c03c60180384849900869d8a04a8aa8532350d4a 100644
 --- a/src/terminal/runtime.rs
 +++ b/src/terminal/runtime.rs
 @@ -423,6 +423,16 @@ impl TerminalRuntime {
@@ -1168,6 +1317,17 @@ index 23b61da26a7ade005ac6263e87b2becdebd225d2..ce891f3b380175189bd1a9a76c62789a
      pub(crate) fn collect_dirty_patch_snapshot(
          &self,
          area_width: u16,
+@@ -497,6 +507,10 @@ impl TerminalRuntime {
+         self.0.try_send_paste(text)
+     }
+ 
++    pub(crate) fn set_visible(&self, visible: bool) {
++        self.0.set_visible(visible);
++    }
++
+     pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {
+         self.0.try_send_focus_event(event)
+     }
 diff --git a/vendor/libghostty-vt/include/ghostty/vt/render.h b/vendor/libghostty-vt/include/ghostty/vt/render.h
 index f6b5e222292e441775ec6a38407ec4c6eccf63b3..1b7db1e8019a430b918bfa09b7677f0792824b11 100644
 --- a/vendor/libghostty-vt/include/ghostty/vt/render.h
@@ -1184,6 +1344,19 @@ index f6b5e222292e441775ec6a38407ec4c6eccf63b3..1b7db1e8019a430b918bfa09b7677f07
  /**
   * Begin an update of a render state instance from a terminal.
   *
+diff --git a/vendor/libghostty-vt/include/ghostty/vt/terminal.h b/vendor/libghostty-vt/include/ghostty/vt/terminal.h
+index 6404af53254db376afce320ea5791fc64b393525..d1488ac8200ef27bf8dc987126063f9cd9caf76f 100644
+--- a/vendor/libghostty-vt/include/ghostty/vt/terminal.h
++++ b/vendor/libghostty-vt/include/ghostty/vt/terminal.h
+@@ -1586,6 +1586,8 @@ typedef enum GHOSTTY_ENUM_TYPED {
+   GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_PRESERVE_PNG = 40,
+   /** Optional synchronous GhosttyKittyImageSnapshotFileFn; NULL disables. */
+   GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_SNAPSHOT_FILE = 41,
++  /** Whether the terminal is visible. Input type: bool*. */
++  GHOSTTY_TERMINAL_OPT_VISIBLE = 42,
+   GHOSTTY_TERMINAL_OPT_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
+ } GhosttyTerminalOption;
+ 
 diff --git a/vendor/libghostty-vt/src/lib_vt.zig b/vendor/libghostty-vt/src/lib_vt.zig
 index 05bc0baa153eb00847890f4da48dc614ae155a7e..fe231e25da77eea38e00da9f244c988350dad529 100644
 --- a/vendor/libghostty-vt/src/lib_vt.zig
@@ -1230,6 +1403,42 @@ index c108456f2e66be8e23c1a9677fa46c4c1d0dc903..4c9ed90057dc004b1618d36971db0793
  pub fn begin_update(
      state_: RenderState,
      terminal_: terminal_c.Terminal,
+diff --git a/vendor/libghostty-vt/src/terminal/c/terminal.zig b/vendor/libghostty-vt/src/terminal/c/terminal.zig
+index e825183e97de259c77981b4c2b14419ebc5e2195..0a6d347554e2f590f41e0d8328ef31b12d061eed 100644
+--- a/vendor/libghostty-vt/src/terminal/c/terminal.zig
++++ b/vendor/libghostty-vt/src/terminal/c/terminal.zig
+@@ -1186,6 +1186,7 @@ pub const Option = enum(c_int) {
+     clipboard_write_max_bytes = 39,
+     kitty_image_preserve_png = 40,
+     kitty_image_snapshot_file = 41,
++    visible = 42,
+ 
+     /// Input type expected for setting the option.
+     pub fn InType(comptime self: Option) type {
+@@ -1215,6 +1216,7 @@ pub const Option = enum(c_int) {
+             .kitty_image_medium_shared_mem,
+             .glyph_protocol,
+             .title_report,
++            .visible,
+             => ?*const bool,
+             .kitty_image_medium_temp_file => ?*const lib.String,
+             .apc_max_bytes,
+@@ -1449,6 +1451,15 @@ fn setTyped(
+             if (value) |ptr| ptr.* else 0,
+         .clipboard_write_max_bytes => wrapper.stream.handler.kitty_clipboard_write_max_bytes =
+             if (value) |ptr| ptr.* else kitty_clipboard.max_write_size,
++        .visible => {
++            const visible = (value orelse return .invalid_value).*;
++            if (wrapper.terminal.flags.visible != visible) {
++                wrapper.terminal.flags.visible = visible;
++                if (wrapper.terminal.modes.get(.report_visibility)) {
++                    wrapper.stream.handler.sendVisibilityReport();
++                }
++            }
++        },
+         .mode, .mode_default => {
+             const config = (value orelse return .invalid_value).*;
+             const mode = config.toMode() orelse return .invalid_value;
 diff --git a/vendor/libghostty-vt/src/terminal/render.zig b/vendor/libghostty-vt/src/terminal/render.zig
 index 6bcddb2c2b7dc5f468af6d1d060dc128532eabd6..d94b131a59b226d676189695a6625b78972f73f8 100644
 --- a/vendor/libghostty-vt/src/terminal/render.zig
@@ -1306,3 +1515,16 @@ index 6bcddb2c2b7dc5f468af6d1d060dc128532eabd6..d94b131a59b226d676189695a6625b78
      }
  
      /// Complete a prior `beginUpdate` call by performing any deferred
+diff --git a/vendor/libghostty-vt/src/terminal/stream_terminal.zig b/vendor/libghostty-vt/src/terminal/stream_terminal.zig
+index 61172423a61764e3fe3e89c3ba2d75e24c039c64..01827d2ba1ebc4cfe9fad8ced0c2e57ba6fae8ce 100644
+--- a/vendor/libghostty-vt/src/terminal/stream_terminal.zig
++++ b/vendor/libghostty-vt/src/terminal/stream_terminal.zig
+@@ -1372,7 +1372,7 @@ pub const Handler = struct {
+         }
+     }
+ 
+-    fn sendVisibilityReport(self: *Handler) void {
++    pub fn sendVisibilityReport(self: *Handler) void {
+         const write_pty = self.effects.write_pty orelse return;
+ 
+         var buf: [device_status.max_visibility_report_encode_size + 1]u8 = undefined;
