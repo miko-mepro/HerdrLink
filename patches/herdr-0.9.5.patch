@@ -408,10 +408,21 @@ index 2cc7784b10aed5e62e8cefcccc28b7d710f94309..47b812358647a7b09f759818de64cb57
      }
  }
 diff --git a/src/pane.rs b/src/pane.rs
-index f80baeb82a158e7b2b1f1bc74a2bde62403678e4..f6739d0968cfc5a5e8121898a073eaf7d1eb0e9f 100644
+index f80baeb82a158e7b2b1f1bc74a2bde62403678e4..40e44b9a1746f888c55ddeaf6ac45beecbeece4b 100644
 --- a/src/pane.rs
 +++ b/src/pane.rs
-@@ -3587,6 +3587,16 @@ impl PaneRuntime {
+@@ -3482,6 +3482,10 @@ impl PaneRuntime {
+         self.terminal.mouse_reporting_enabled()
+     }
+ 
++    pub(crate) fn local_mouse_selection(&self) -> bool {
++        self.terminal.local_mouse_selection()
++    }
++
+     pub fn sgr_pixel_mouse_enabled(&self) -> bool {
+         self.terminal.sgr_pixel_mouse_enabled()
+     }
+@@ -3587,6 +3591,16 @@ impl PaneRuntime {
          self.terminal.render(frame, area, show_cursor);
      }
  
@@ -428,7 +439,7 @@ index f80baeb82a158e7b2b1f1bc74a2bde62403678e4..f6739d0968cfc5a5e8121898a073eaf7
      pub(crate) fn collect_dirty_patch_snapshot(
          &self,
          area_width: u16,
-@@ -3715,6 +3725,14 @@ impl PaneRuntime {
+@@ -3715,6 +3729,14 @@ impl PaneRuntime {
          Bytes::from(payload)
      }
  
@@ -443,7 +454,7 @@ index f80baeb82a158e7b2b1f1bc74a2bde62403678e4..f6739d0968cfc5a5e8121898a073eaf7
      pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {
          if !self.focus_reporting_enabled() {
              return false;
-@@ -5285,6 +5303,7 @@ mod tests {
+@@ -5285,6 +5307,7 @@ mod tests {
                  mouse_alternate_scroll: true,
                  modify_other_keys: true,
                  color_scheme_reporting: true,
