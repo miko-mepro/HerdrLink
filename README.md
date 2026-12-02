@@ -53,7 +53,7 @@ herdr-core/      上游 Herdr Core 源码（不入库）
 
 ### 1. 准备上游源码
 
-在仓库根目录克隆三个上游仓库，`build/prepare.sh` 会切到补丁对应的基线提交：
+在仓库根目录克隆三个上游仓库，`build/prepare.sh` 会切到补丁对应的基线提交并初始化子模块：
 
 ```bash
 git clone https://github.com/herdrdev/herdr.git herdr-cli
@@ -61,13 +61,15 @@ git clone https://github.com/herdrdev/herdr-app.git herdr-app
 git clone https://github.com/herdrdev/herdr-core.git herdr-core
 ```
 
+App 和 Core 的 Ghostty 绑定来自各自的 `vendor/ghostty` 子模块，脚本通过 `git submodule update --init --depth 1` 拉取，需要一次网络访问。
+
 ### 2. 应用补丁
 
 ```bash
 ./build/prepare.sh
 ```
 
-脚本要求工作区干净，逐个切到基线提交（TUI `2ecf19a`、App `9a9ae13`、Core `6e29846`），`git apply --check` 通过后再应用补丁。
+脚本要求工作区干净，逐个切到基线提交（TUI `2ecf19a`、App `9a9ae13`、Core `6e29846`），初始化 `vendor/ghostty` 子模块，`git apply --check` 通过后再应用补丁。
 
 ### 3. 构建
 

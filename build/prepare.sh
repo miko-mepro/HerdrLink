@@ -19,6 +19,13 @@ prepare() {
     echo "$dir 缺少提交 $base，先 git fetch" >&2
     exit 1
   }
+  if [ -f "$dir/.gitmodules" ]; then
+    git -C "$dir" submodule update --init --depth 1
+    if git -C "$dir" submodule status | grep -q '^-'; then
+      echo "$dir 的子模块未就绪" >&2
+      exit 1
+    fi
+  fi
   git -C "$dir" checkout --quiet --detach "$base"
   git -C "$dir" apply --check "$repo_root/patches/$patch"
   git -C "$dir" apply "$repo_root/patches/$patch"
