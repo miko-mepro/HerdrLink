@@ -57,6 +57,11 @@ install_binary "$core" "$bin_dir/herdr-core"
 install_binary "$app" "$app_target"
 ln -sfn herdr-core "$bin_dir/hc"
 
+core_config=${XDG_CONFIG_HOME:-"$HOME/.config"}/herdr-core
+mkdir -p "$core_config"
+printf '%s/herdr\n' "$(cd "$bin_dir" && pwd)" >"$core_config/bridge-tui.new"
+mv -f "$core_config/bridge-tui.new" "$core_config/bridge-tui"
+
 mkdir -p "$mod_dir"
 install -m 0644 "$repo_root/plugin/app/herdr-tui/main.js" "$mod_dir/main.js"
 install -m 0644 "$repo_root/plugin/app/herdr-tui/mod.json" "$mod_dir/mod.json"

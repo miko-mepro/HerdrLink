@@ -132,6 +132,41 @@ index 3dbdceafc9b2020c20519004c6a8d3bc6e1dfeeb..6878e31b4777fe44c106f4887166317d
      eprintln!("  herdr terminal title set <title>");
      eprintln!("  herdr terminal title clear");
      eprintln!("  detach from direct attach with ctrl+b q; send literal ctrl+b with ctrl+b ctrl+b");
+diff --git a/src/cli/server.rs b/src/cli/server.rs
+index 657a5db8e9b44b07dd6b0223dcb64c7ef6c87b4d..2ec71235954aec53b59d258095a02cc9b2d84441 100644
+--- a/src/cli/server.rs
++++ b/src/cli/server.rs
+@@ -11,6 +11,10 @@ pub(super) fn run_server_command(args: &[String]) -> std::io::Result<Option<i32>
+     };
+ 
+     match subcommand {
++        "start" if args.len() == 1 => {
++            crate::server::autodetect::ensure_server()?;
++            Ok(Some(0))
++        }
+         "stop" => server_stop(&args[1..]).map(Some),
+         "live-handoff" => server_live_handoff(&args[1..]).map(Some),
+         "--handoff-import" => Ok(None),
+@@ -264,6 +268,7 @@ fn parse_live_handoff_params(args: &[String]) -> Option<ServerLiveHandoffParams>
+ fn print_server_help() {
+     eprintln!("herdr server commands:");
+     eprintln!("  herdr server                run as headless server");
++    eprintln!("  herdr server start          start the local server in the background");
+     #[cfg(windows)]
+     eprintln!("  herdr server --allow-unelevated-clients  allow ordinary same-account clients to control an elevated server");
+     eprintln!("  herdr server stop           stop the running server via the API socket");
+diff --git a/src/cli/spec.rs b/src/cli/spec.rs
+index 9a503a18ae67fdb4038404eaa689e254df8220b5..433472ffbabac6d64b508922bff41e42b1444136 100644
+--- a/src/cli/spec.rs
++++ b/src/cli/spec.rs
+@@ -159,6 +159,7 @@ fn channel_command() -> Command {
+ fn server_command() -> Command {
+     let command = Command::new("server")
+         .about("Run or control the headless server")
++        .subcommand(Command::new("start").about("Start the local server in the background"))
+         .subcommand(Command::new("stop").about("Stop the running server"))
+         .subcommand(Command::new("reload-config").about("Reload config in the running server"))
+         .subcommand(
 diff --git a/src/client/terminal_sessions.rs b/src/client/terminal_sessions.rs
 index 2cc7784b10aed5e62e8cefcccc28b7d710f94309..47b812358647a7b09f759818de64cb5759443b02 100644
 --- a/src/client/terminal_sessions.rs
@@ -601,6 +636,40 @@ index ead2ddd7b4a6290eaa054c8b22513c1c685530dd..22c61c010460d569a7357d3f8e9e5bfc
  }
  
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+diff --git a/src/server/autodetect.rs b/src/server/autodetect.rs
+index 729e7890aaf35d903e6aaabed634a03f6ab7ba5c..478f710a550453ba24f14a3d168b0623fd9dfd4f 100644
+--- a/src/server/autodetect.rs
++++ b/src/server/autodetect.rs
+@@ -222,6 +222,19 @@ pub fn spawn_server_daemon() -> io::Result<u32> {
+     Ok(pid)
+ }
+ 
++pub(crate) fn ensure_server() -> io::Result<()> {
++    let socket = client_socket_path();
++    if !is_server_listening_at(&socket)? {
++        start_and_wait(&socket)?;
++    }
++    Ok(())
++}
++
++fn start_and_wait(socket: &Path) -> io::Result<()> {
++    spawn_server_daemon()?;
++    wait_for_server_socket(socket, SERVER_READY_TIMEOUT)
++}
++
+ fn build_server_daemon_command(exe: PathBuf) -> Command {
+     let mut command = Command::new(&exe);
+     command
+@@ -324,8 +337,7 @@ pub fn auto_detect_launch(saved_federation: bool) -> io::Result<()> {
+             }
+         } else {
+             info!("no server running, spawning server daemon");
+-            spawn_server_daemon()
+-                .and_then(|_| wait_for_server_socket(&socket_path, SERVER_READY_TIMEOUT))
++            start_and_wait(&socket_path)
+         }
+     });
+     if let Err(error) = startup {
 diff --git a/src/server/client_shell.rs b/src/server/client_shell.rs
 index 0a98da0979cecc124de1581939cabfceb0c7d5e9..fdf2db9d3d3cff951fa2c1d572f3f9b7592fbb96 100644
 --- a/src/server/client_shell.rs

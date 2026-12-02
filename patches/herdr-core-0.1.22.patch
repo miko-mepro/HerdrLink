@@ -585,10 +585,62 @@ index 92d342cb1a2679d7ff1306fa6d5e78d2ed68c69f..5177903b4de2de0560fd34b37e924a3a
                  history: 0,
                  size: (80, 24),
 diff --git a/crates/herdr-core/src/server.rs b/crates/herdr-core/src/server.rs
-index 3505629c7c913ee47825ff3ff2788fd0b273830b..99fbb4da9243c12bc467351d3003a04e31c417f7 100644
+index 3505629c7c913ee47825ff3ff2788fd0b273830b..68e7439968e5c8a97951f788df9475573a21e5c7 100644
 --- a/crates/herdr-core/src/server.rs
 +++ b/crates/herdr-core/src/server.rs
-@@ -432,7 +432,13 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
+@@ -71,6 +71,12 @@ pub fn serve() -> io::Result<()> {
+ 
+     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+         let mut listener = AsyncListener::serve(bound)?;
++        let bridge = core.clone();
++        tokio::spawn(async move {
++            if let Err(err) = start_bridge_tui(&bridge.paths).await {
++                eprintln!("core: cannot start the paired Herdr server: {err}");
++            }
++        });
+         platform::start_logout_linger();
+         crate::restart::discard(&core.paths);
+         let kept = core.clone();
+@@ -109,6 +115,38 @@ pub fn serve() -> io::Result<()> {
+     })
+ }
+ 
++async fn start_bridge_tui(paths: &Paths) -> io::Result<()> {
++    if paths.state.file_name() != Some(std::ffi::OsStr::new("default")) {
++        return Ok(());
++    }
++    let hook = paths.config.with_file_name("bridge-tui");
++    let executable = match std::fs::read_to_string(&hook) {
++        Ok(value) => value,
++        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
++        Err(err) => return Err(err),
++    };
++    let executable = Path::new(executable.strip_suffix('\n').unwrap_or(&executable));
++    if !executable.is_absolute() {
++        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} must contain an absolute Herdr path", hook.display())));
++    }
++    let mut command = tokio::process::Command::new(executable);
++    command.args(["server", "start"])
++        .stdin(std::process::Stdio::null())
++        .stdout(std::process::Stdio::null())
++        .env_remove(crate::sweep::RUNTIME)
++        .kill_on_drop(true);
++    if let Some(home) = std::env::var_os("HOME") {
++        command.current_dir(home);
++    }
++    let status = tokio::time::timeout(std::time::Duration::from_secs(20), command.status())
++        .await
++        .map_err(io::Error::other)??;
++    if !status.success() {
++        return Err(io::Error::other(format!("{} server start: {status}", executable.display())));
++    }
++    Ok(())
++}
++
+ /// Finish queued registry work before the runtime cancels its tasks (which still own Core).
+ pub(crate) async fn finish(core: &Core) -> io::Result<()> {
+     if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
+@@ -432,7 +470,13 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
              (ch, wire::RESIZE) if payload.len() == 4 => {
                  core.viewer_resize(conn, ch, u16_at(&payload, 0), u16_at(&payload, 2))
              }

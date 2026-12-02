@@ -118,8 +118,8 @@ ZIG_ROOT=$BUILD_ROOT ZIG_REAL=/path/to/zig ./build/fetch-zig-deps.py build.log
 1. 备份现有二进制到 `~/.local/share/herdr-tools/backups/<时间戳>/`。
 2. 安装 `~/.local/bin/herdr`、`~/.local/bin/herdr-core`，并保持 `~/.local/bin/hc` 指向 `herdr-core`。
 3. 安装 `~/.local/share/herdr-app/herdr-app`（沿用 `~/.local/bin/herdr-app` 的软链目标）。
-4. 复制 App 模块到 `~/.config/herdr-app/mods/herdr-tui/`。
-5. 链接 TUI 插件：`herdr plugin link --enabled <仓库>/plugin`。
+4. 复制 App 模块到 `~/.config/herdr-app/mods/herdr-tui/`，并在 `~/.config/herdr-core/bridge-tui` 登记 TUI 的可执行文件路径。
+5. 链接 TUI 插件，命令为 `herdr plugin link <仓库>/plugin --enabled`。
 
 完成后重启使新版本生效：
 
@@ -131,10 +131,13 @@ hc server restart
 
 TUI 的热切换保留现有窗格和程序；Core 重启后 holder 进程继续持有终端，程序不中断。
 
-手工安装时，除上述四个文件外还需要：
+手工安装时，链接插件并登记 TUI 的可执行文件路径：
 
 ```bash
-herdr plugin link --enabled "$PWD/plugin"
+herdr plugin link "$PWD/plugin" --enabled
+core_config=${XDG_CONFIG_HOME:-"$HOME/.config"}/herdr-core
+mkdir -p "$core_config"
+printf '%s\n' "$(command -v herdr)" > "$core_config/bridge-tui"
 ```
 
 插件 ID 为 `local.herdr-bridge`。插件状态和映射位于 `~/.local/state/herdr/plugins/local.herdr-bridge/`，重新链接不会丢失映射。
@@ -154,6 +157,8 @@ herdr plugin link --enabled "$PWD/plugin"
 
 ## 使用
 
+- **服务启动**：默认 Core 启动时会运行 `herdr server start`，TUI server 启动时由插件启动 Core。后台启动只拉起服务，App 窗口按需打开。
+- **开机恢复**：只打开 TUI 时，桥接服务会从 Core 读取 App 保存的工作区和标签，并连接其中仍可用的终端。整机重启后，启用 `keep` 的 Core 终端会用新 shell 恢复。
 - **自动镜像**：在任一端新开本地终端，对端对应标签中出现镜像。窗格分割方向和比例由两端各自管理。
 - **手动连接**：TUI 用 `hc: attach a terminal` 选终端，App 用命令面板的「连接 TUI 终端」；App 入口支持空窗口。
 - **右键**：镜像中右键打开 App 菜单，选择 **Send right-clicks to pane** 后右键事件转发给源程序。设置按终端保存在 `herdr.right-click` 标签。Shift + 右键始终打开 App 菜单。

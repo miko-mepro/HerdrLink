@@ -10,9 +10,9 @@ const { execFileSync } = require('node:child_process');
 const { attachArgv } = require('./hc');
 const { core, readAppMirrors, forwardLayout, mapMirrorLayout, syncTuiToApp } = require('./app-mirror');
 const { readDirections, stateDir } = require('./bridge-config');
-const { hcBinary, listTerminals, liveTerminals } = require('./hc-cli');
+const { hcBinary, listTerminals, liveTerminals, readLayoutDocument } = require('./hc-cli');
 const { PLUGIN_ID, runHerdr, findPaneId } = require('./herdr');
-const { createHealTracker, isAutoTabLabel, nameKey, normalizeState, paneAgents, parseAppLs, parseTui, planHeal, planSync } = require('./sync');
+const { createHealTracker, isAutoTabLabel, nameKey, normalizeState, paneAgents, parseAppLs, parseSavedAppLayout, parseTui, planHeal, planSync } = require('./sync');
 
 // herdr passes this to panes the plugin opens itself, so bin/hc-shell (the TUI's
 // default shell) starts a plain shell there instead of a new hc terminal.
@@ -76,15 +76,15 @@ function appBinary() {
   return process.env.HERDR_APP_BIN_PATH || 'herdr-app';
 }
 
-// The app's local spaces, or null when the app is not reachable (then nothing changes).
+// 从 App 窗口读取当前布局和 Agent 状态。
 function readApp() {
-  // The app sometimes drops the call ("the window hung up"). Retry once before giving up.
+  // 窗口在重连时可能关闭当前请求，重试一次。
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
       const stdout = execFileSync(appBinary(), ['ls'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000 });
       return parseAppLs(stdout);
     } catch (error) {
-      // Log the cause: a silent null hides why the app read fails.
+      if (String(error.stderr || '').includes('no Herdr window at ')) return null;
       const reason = [error.code, error.signal, error.stderr || error.message].filter(Boolean).join(' ');
       process.stderr.write(`${new Date().toISOString()} hc-sync: herdr-app ls error (attempt ${attempt}): ${String(reason).trim().slice(0, 300)}\n`);
     }
@@ -400,18 +400,19 @@ function syncLayout(state, snapshot, directions, closeEvents, dryRun, result) {
   const ctx = { state, tui, free: new Map(), unclaimedTab: new Map() };
   if (directions.appToTui) syncAppToTui(ctx, snapshot, closeEvents, result, dryRun);
   const spaces = forwardLayout(snapshot.spaces, snapshot.mirrors, snapshot.guard.liveTerminals);
-  applyOps(planSync(spaces, tui, state, snapshot.guard, directions), ctx, result, dryRun);
-  if (directions.appToTui && !dryRun) result.errors.push(...reportAgents(spaces, state));
+  applyOps(planSync(spaces, tui, state, snapshot.guard, { ...directions, appOnline: snapshot.appOnline }), ctx, result, dryRun);
+  if (directions.appToTui && snapshot.appOnline && !dryRun) result.errors.push(...reportAgents(spaces, state));
   if (directions.tuiToApp) {
     syncTuiToApp({ tui, state, mirrors: snapshot.mirrors, liveTerminals: snapshot.guard.liveTerminals,
       ops: result.ops, errors: result.errors, dryRun });
   }
 }
 
+let previousAppOnline;
+
 function syncOnce({ dryRun = false, closeEvents = [] } = {}) {
   const directions = readDirections();
   const result = { ops: [], errors: [], notes: [] };
-  let appUnavailable = false;
   function reconcile(state) {
     // 保留布局和活跃窗格，暂停期间的关闭记录不参与后续联动。
     if (!directions.appToTui && !dryRun) {
@@ -421,30 +422,26 @@ function syncOnce({ dryRun = false, closeEvents = [] } = {}) {
     if (!directions.tuiToApp) state.mirrors = {};
     if (!directions.appToTui && !directions.tuiToApp) return;
     const snapshot = readSnapshot();
-    if (!snapshot) {
-      appUnavailable = true;
-      return;
+    if (!dryRun && snapshot.appOnline !== previousAppOnline) {
+      if (!snapshot.appOnline) result.notes.push('App 窗口不可用，读取 Core 保存的布局');
+      else if (previousAppOnline === false) result.notes.push('App 窗口已连接，读取当前布局');
+      previousAppOnline = snapshot.appOnline;
     }
     syncLayout(state, snapshot, directions, closeEvents, dryRun, result);
   }
   if (dryRun) reconcile(loadState());
   else withState(reconcile);
-  if (appUnavailable) {
-    const message = '无法读取 App 布局';
-    if (!dryRun) throw new Error(message);
-    result.errors.push(message);
-  }
   return result;
 }
 
-// Reads the app with the guard planSync needs before it closes a pane. Null when the app read failed.
+// 窗口未启动时，使用 Core 中的布局文档，并根据同一 Core 的存活终端同步。
 function readSnapshot() {
   const snapshotAt = Date.now();
-  const spaces = readApp();
-  if (spaces === null) return null;
+  const windowSpaces = readApp();
+  const spaces = windowSpaces ?? parseSavedAppLayout(readLayoutDocument());
   const live = new Set(liveTerminals(listTerminals().terminals).map((terminal) => terminal.address));
   const mirrors = readAppMirrors(spaces, live);
-  return { spaces, mirrors, guard: { snapshotAt, liveTerminals: live } };
+  return { spaces, mirrors, appOnline: windowSpaces !== null, guard: { snapshotAt, liveTerminals: live } };
 }
 
 module.exports = { PLAIN_ENV, loadState, withState, readApp, readTui, attachCommand, startTerminal, syncOnce };

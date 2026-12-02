@@ -25,4 +25,21 @@ function listTerminals() {
   return parseLs(stdout);
 }
 
-module.exports = { HcMissingError, hcBinary, listTerminals, liveTerminals };
+// 通过 Core 的 RPC 读取 App 写入的持久布局。
+function readLayoutDocument() {
+  const request = { jsonrpc: '2.0', id: 1, method: 'doc.get', params: { name: 'herdr-app' } };
+  const stdout = execFileSync(hcBinary(), ['connect'], {
+    input: JSON.stringify(request) + '\n',
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeout: 8_000,
+    maxBuffer: 2 * 1024 * 1024,
+  });
+  const reply = JSON.parse(stdout);
+  if (reply?.id !== request.id || !reply.result || !Object.hasOwn(reply.result, 'value')) {
+    throw new Error(`无法读取 Core 保存的 App 布局：${reply?.error?.message || '无效的 doc.get 响应'}`);
+  }
+  return reply.result.value;
+}
+
+module.exports = { HcMissingError, hcBinary, listTerminals, liveTerminals, readLayoutDocument };

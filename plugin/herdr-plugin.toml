@@ -47,9 +47,9 @@ title = "hc: convert panes to synced"
 command = ["node", "bin/convert.js"]
 placement = "popup"
 
-# Keeps TUI workspaces, tabs and panes in step with the herdr app's spaces, tabs and terminals.
+# 启动 Core 后，启动或复用本会话的布局同步服务。
 [[startup]]
-command = ["bash", "scripts/ensure-sync.sh"]
+command = ["bash", "scripts/ensure-sync.sh", "--startup"]
 
 # Heals a dead watcher on the next pane focus.
 [[events]]

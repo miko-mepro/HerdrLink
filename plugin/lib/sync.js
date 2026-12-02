@@ -57,6 +57,20 @@ function parseAppLs(text) {
   } catch (error) {
     throw new SyncParseError(`herdr-app ls did not return JSON: ${error.message}`);
   }
+  return readAppSpaces(data, (tab) => Array.isArray(tab.terminals) ? tab.terminals : []);
+}
+
+function* savedTabTerminals(node) {
+  if (node?.type === 'block' && node.content?.terminal) yield node.content;
+  for (const child of node?.children || []) yield* savedTabTerminals(child);
+}
+
+function parseSavedAppLayout(document) {
+  if (document === null) return [];
+  return readAppSpaces(document, (tab) => savedTabTerminals(tab.root));
+}
+
+function readAppSpaces(data, readTerminals) {
   if (!data || !Array.isArray(data.spaces)) {
     throw new SyncParseError('herdr-app ls JSON has no spaces array');
   }
@@ -72,7 +86,7 @@ function parseAppLs(text) {
       }
       const terminals = [];
       const agents = {};
-      for (const entry of Array.isArray(tab.terminals) ? tab.terminals : []) {
+      for (const entry of readTerminals(tab)) {
         const address = entry && entry.terminal;
         if (!isValidAddress(address)) {
           continue;
@@ -177,7 +191,7 @@ function planPaneChanges(spaces, tui, state, guard) {
   return { ops, reopened };
 }
 
-function planSync(spaces, tui, rawState, guard = {}, { appToTui = true, tuiToApp = true } = {}) {
+function planSync(spaces, tui, rawState, guard = {}, { appToTui = true, tuiToApp = true, appOnline = true } = {}) {
   const state = normalizeState(rawState);
   const { ops, reopened } = appToTui ? planPaneChanges(spaces, tui, state, guard) : { ops: [], reopened: new Set() };
   const spaceLive = new Map();
@@ -199,21 +213,21 @@ function planSync(spaces, tui, rawState, guard = {}, { appToTui = true, tuiToApp
   for (const space of spaces) {
     const workspaceId = spaceLive.get(space.spaceId) ? state.spaces[space.spaceId] : null;
     const openTabs = space.tabs.filter((tab) => tab.terminals.some(needsPane));
-    if (workspaceId) {
+    if (workspaceId && appOnline) {
       const key = nameKey('space', space.spaceId);
       const tuiName = tui.workspaces.get(workspaceId) || '';
       const direction = nameDirection(state.names[key], space.name, tuiName);
       if (appToTui && direction === 'toTui') ops.push({ type: 'renameWorkspace', spaceId: space.spaceId, workspaceId, name: space.name });
       if (tuiToApp && direction === 'toApp') ops.push({ type: 'renameAppSpace', spaceId: space.spaceId, workspaceId, name: tuiName });
       if (direction === 'record') ops.push({ type: 'recordName', key, name: space.name });
-    } else if (openTabs.length > 0) {
+    } else if (!workspaceId && openTabs.length > 0) {
       ops.push({ type: 'createWorkspace', spaceId: space.spaceId, name: space.name, folder: space.folder });
     }
     for (const tab of space.tabs) {
       const appTabName = appTabNameOf(tab);
       const tuiTabId = tabLive.get(tab.tabId) ? state.tabs[tab.tabId].tuiTabId : null;
       const toOpen = tab.terminals.filter(needsPane);
-      if (tuiTabId) {
+      if (tuiTabId && appOnline) {
         const key = nameKey('tab', tab.tabId);
         const tuiName = unnumbered(tui.tabs.get(tuiTabId)?.label || '');
         // A tab label herdr made from the running program or its title changes on its own.
@@ -226,7 +240,7 @@ function planSync(spaces, tui, rawState, guard = {}, { appToTui = true, tuiToApp
           if (tuiToApp && direction === 'toApp') ops.push({ type: 'renameAppTab', tabId: tab.tabId, tuiTabId, name: tuiName });
           if (direction === 'record') ops.push({ type: 'recordName', key, name: appTabName });
         }
-      } else if (toOpen.length > 0) {
+      } else if (!tuiTabId && toOpen.length > 0) {
         ops.push({ type: 'createTab', spaceId: space.spaceId, tabId: tab.tabId, name: appTabName, folder: space.folder });
       }
       for (const terminal of toOpen) {
@@ -385,6 +399,7 @@ module.exports = {
   emptyState,
   normalizeState,
   parseAppLs,
+  parseSavedAppLayout,
   parseTui,
   stripNumber,
   holdPane,
