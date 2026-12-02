@@ -633,7 +633,7 @@ index 65e875b82605a72b6654037d241ec275cc271f36..37e98b879c51e69690d6fc1bd9127f47
              _ => None,
          })
 diff --git a/src/server/headless.rs b/src/server/headless.rs
-index cb2c61964024ed3920b81943998dc03f3e527d0c..3324cd6a753411d641c504aac888d775fd15f4e7 100644
+index cb2c61964024ed3920b81943998dc03f3e527d0c..362d08e8ad365a615a53ba7fd49f7ad070f8ec9f 100644
 --- a/src/server/headless.rs
 +++ b/src/server/headless.rs
 @@ -228,7 +228,7 @@ pub struct HeadlessServer {
@@ -714,33 +714,11 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..3324cd6a753411d641c504aac888d775
          };
          client.render_state.reset_baseline();
          client.last_activity = stamp;
-@@ -1326,6 +1337,71 @@ impl HeadlessServer {
+@@ -1326,6 +1337,47 @@ impl HeadlessServer {
          true
      }
  
-+    fn release_focused_pane_observer_size(&mut self, client_id: u64) -> bool {
-+        let Some(target) = self.shell_focus_target(client_id) else {
-+            return false;
-+        };
-+        let Some(terminal_id) = self.app.state.workspaces[target.workspace_index]
-+            .terminal_id(target.pane_id)
-+            .map(|id| id.as_str().to_owned())
-+        else {
-+            return false;
-+        };
-+        let Some(&owner) = self.terminal_attach_owners.get(&terminal_id) else {
-+            return false;
-+        };
-+        if !matches!(
-+            self.clients.get(&owner).map(|client| &client.mode),
-+            Some(ClientConnectionMode::TerminalObserve { .. })
-+        ) {
-+            return false;
-+        }
-+        self.release_terminal_size(owner, &terminal_id)
-+    }
-+
-+    fn set_observer_focus(&mut self, client_id: u64, focused: bool) -> bool {
++    fn set_observer_visibility(&mut self, client_id: u64, visible: bool) -> bool {
 +        let Some(ClientConnection {
 +            mode:
 +                ClientConnectionMode::TerminalObserve {
@@ -749,25 +727,23 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..3324cd6a753411d641c504aac888d775
 +                },
 +            terminal_size: (cols, rows),
 +            cell_size,
++            outer_terminal_focus,
 +            ..
-+        }) = self.clients.get(&client_id) else {
++        }) = self.clients.get_mut(&client_id) else {
 +            return false;
 +        };
-+        let terminal_id = terminal_id.clone();
-+        if !focused {
-+            if !self.release_terminal_size(client_id, &terminal_id) {
-+                return false;
-+            }
-+            let controller = self.shell_geometry_controller_for_terminal(&terminal_id);
-+            self.restore_terminal_size(controller);
-+            return true;
++        *outer_terminal_focus = Some(visible);
++        // 隐藏时保留实际尺寸，直到 TUI 显示该窗格或观察连接断开。
++        if !visible {
++            return false;
 +        }
++        let terminal_id = terminal_id.clone();
++        let (cols, rows, cell_size) = (*cols, *rows, *cell_size);
 +        if self.terminal_attach_owners.get(&terminal_id).is_some_and(|owner| {
-+            *owner == client_id
-+                || matches!(
-+                    self.clients.get(owner).map(|client| &client.mode),
-+                    Some(ClientConnectionMode::TerminalAttach { .. })
-+                )
++            matches!(
++                self.clients.get(owner).map(|client| &client.mode),
++                Some(ClientConnectionMode::TerminalAttach { .. })
++            )
 +        }) {
 +            return false;
 +        }
@@ -779,14 +755,14 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..3324cd6a753411d641c504aac888d775
 +        };
 +        self.terminal_attach_owners.insert(terminal_id, client_id);
 +        self.app.state.direct_attach_resize_locks.insert(id);
-+        runtime.resize(*rows, *cols, cell_size.width_px, cell_size.height_px);
++        runtime.resize(rows, cols, cell_size.width_px, cell_size.height_px);
 +        true
 +    }
 +
      fn control_terminal_client(&mut self, client_id: u64, target: String, takeover: bool) -> bool {
          let Some(terminal_id) = self.resolve_terminal_session_target(client_id, &target, "control")
          else {
-@@ -1345,14 +1421,25 @@ impl HeadlessServer {
+@@ -1345,14 +1397,25 @@ impl HeadlessServer {
          row: Option<u16>,
          modifiers: u8,
      ) -> bool {
@@ -818,7 +794,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..3324cd6a753411d641c504aac888d775
              return false;
          };
  
-@@ -1379,17 +1466,24 @@ impl HeadlessServer {
+@@ -1379,17 +1442,24 @@ impl HeadlessServer {
          let Some(client) = self.clients.get(&client_id) else {
              return false;
          };
@@ -847,7 +823,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..3324cd6a753411d641c504aac888d775
          let Some(position) = terminal_attach_mouse_position(
              runtime,
              terminal_size,
-@@ -1784,7 +1878,13 @@ impl HeadlessServer {
+@@ -1784,7 +1854,13 @@ impl HeadlessServer {
              return false;
          }
  
@@ -862,7 +838,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..3324cd6a753411d641c504aac888d775
              if existing_owner != client_id && !takeover {
                  self.send_to_client(
                      client_id,
-@@ -2053,7 +2153,21 @@ impl HeadlessServer {
+@@ -2053,7 +2129,21 @@ impl HeadlessServer {
                  takeover,
              } => self.attach_terminal_client(client_id, terminal_id, takeover),
              ServerEvent::ClientObserveTerminal { client_id, target } => {
@@ -885,7 +861,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..3324cd6a753411d641c504aac888d775
              }
              ServerEvent::ClientControlTerminal {
                  client_id,
-@@ -2184,47 +2298,23 @@ impl HeadlessServer {
+@@ -2184,47 +2274,26 @@ impl HeadlessServer {
                      height_px: cell_height_px,
                  };
                  let pixel_mouse = pixel_mouse && observed.is_known();
@@ -925,12 +901,15 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..3324cd6a753411d641c504aac888d775
 -                    ..
 -                }) = self.clients.get_mut(&client_id)
 +                let terminal_id = client.mode.size_target().map(str::to_owned);
++                let controls_size = !matches!(client.mode, ClientConnectionMode::TerminalObserve { .. })
++                    || client.outer_terminal_focus == Some(true);
 +                client.terminal_size = (cols, rows);
 +                client.cell_size = observed;
 +                client.pixel_mouse = pixel_mouse;
 +                client.render_state.request_repaint();
-+                let owned_terminal = terminal_id
-+                    .filter(|id| self.terminal_attach_owners.get(id) == Some(&client_id));
++                let owned_terminal = terminal_id.filter(|id| {
++                    controls_size && self.terminal_attach_owners.get(id) == Some(&client_id)
++                });
 +                if let Some(runtime) = owned_terminal
 +                    .as_deref()
 +                    .and_then(|id| self.runtime_for_terminal_id_string(id))
@@ -947,7 +926,7 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..3324cd6a753411d641c504aac888d775
              }
              ServerEvent::ClientShellResize {
                  client_id,
-@@ -2284,6 +2374,12 @@ impl HeadlessServer {
+@@ -2284,6 +2353,12 @@ impl HeadlessServer {
                  let Some(client) = self.clients.get(&client_id) else {
                      return false;
                  };
@@ -955,24 +934,67 @@ index cb2c61964024ed3920b81943998dc03f3e527d0c..3324cd6a753411d641c504aac888d775
 +                    client.mode,
 +                    ClientConnectionMode::TerminalObserve { viewport: Some(_), .. }
 +                ) {
-+                    return self.set_observer_focus(client_id, focused);
++                    return self.set_observer_visibility(client_id, focused);
 +                }
                  if !client.is_active_shell_client() || client.outer_terminal_focus == Some(focused)
                  {
                      return false;
-@@ -2300,7 +2396,11 @@ impl HeadlessServer {
-                 }
-                 if focused {
-                     self.promote_client_to_foreground(client_id);
--                    self.claim_shell_tab_geometry(client_id, false);
-+                    let released_observer = self.release_focused_pane_observer_size(client_id);
-+                    let claimed = self.claim_shell_tab_geometry(client_id, false);
-+                    if released_observer && !claimed {
-+                        self.resize_shell_tab_if_controller(client_id, false);
-+                    }
-                     if !another_focused_viewer {
-                         if let Some(target) = self.shell_focus_target(client_id) {
-                             self.send_shell_focus_target(
+diff --git a/src/server/headless/client_views.rs b/src/server/headless/client_views.rs
+index 31b39be2e2f0efa53d77521527a44203b8feb4d9..88177564d0b4cbf920768647755b720342a1e0ab 100644
+--- a/src/server/headless/client_views.rs
++++ b/src/server/headless/client_views.rs
+@@ -690,6 +690,30 @@ impl HeadlessServer {
+         reapplied
+     }
+ 
++    fn release_visible_observer_sizes(&mut self, target: crate::ui::TabSurfaceTarget) -> bool {
++        let workspace = &self.app.state.workspaces[target.workspace_index];
++        let tab = &workspace.tabs[target.tab_index];
++        let owners = tab
++            .layout
++            .pane_ids()
++            .into_iter()
++            .filter(|pane| !tab.zoomed || *pane == tab.layout.focused())
++            .filter_map(|pane| workspace.terminal_id(pane))
++            .filter_map(|terminal| {
++                let id = terminal.as_str();
++                let &owner = self.terminal_attach_owners.get(id)?;
++                let client = self.clients.get(&owner)?;
++                matches!(client.mode, ClientConnectionMode::TerminalObserve { .. })
++                    .then(|| (id.to_owned(), owner))
++            })
++            .collect::<Vec<_>>();
++        let released = !owners.is_empty();
++        for (terminal_id, owner) in owners {
++            self.release_terminal_size(owner, &terminal_id);
++        }
++        released
++    }
++
+     pub(super) fn claim_shell_tab_geometry(
+         &mut self,
+         client_id: u64,
+@@ -702,13 +726,16 @@ impl HeadlessServer {
+         {
+             return false;
+         }
+-        let Some(tab_id) = self.shell_tab_id_for_client(client_id) else {
++        let Some(target) = self.shell_target_for_client(client_id) else {
+             return false;
+         };
+-        if self.tab_geometry_controllers.insert(tab_id, client_id) == Some(client_id) {
++        let Some(tab_id) = self.tab_id_for_target(target) else {
+             return false;
+-        }
+-        self.apply_shell_tab_geometry(client_id, start_pending_agent_resumes)
++        };
++        let released = self.release_visible_observer_sizes(target);
++        let claimed = self.tab_geometry_controllers.insert(tab_id, client_id) != Some(client_id);
++        (released || claimed)
++            && self.apply_shell_tab_geometry_to_target(client_id, target, start_pending_agent_resumes)
+     }
+ 
+     pub(super) fn claim_unowned_shell_tab_geometry(
 diff --git a/src/server/headless/render.rs b/src/server/headless/render.rs
 index aa075a956eb48df886b7fea90208851a48c8822e..d76f7c23149fb0405f8afcf5aa287cc27dc12558 100644
 --- a/src/server/headless/render.rs

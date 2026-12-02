@@ -222,6 +222,7 @@ function flushInput() {
     pendingInput = pendingInput.slice(token[0].length);
     const { button, column, row, edge, page, focus } = token.groups;
     if (focus) {
+      // App 镜像使用 DEC 1004 上报可见窗格的尺寸控制状态。
       sendViewportCommand('terminal.focus', { focused: focus === 'I' });
     } else if (page) {
       scrollBy((page === '5' ? 1 : -1) * Math.max(1, viewport().rows - 1));

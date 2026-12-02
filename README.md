@@ -17,7 +17,7 @@
 - **终端身份**：App 镜像标签显示源终端的前台程序名（`bash`、`pi` 等），来自 TUI 的 `pane.process_info`；手动命名的标签和 Agent 名称保持不变。
 - **右键转发**：镜像界面右键打开 App 菜单，**Send right-clicks to pane** 开启后，右键按下、拖拽、松开转发给源程序；源程序未开启鼠标上报时该选项不生效。Shift + 右键始终打开 App 菜单。
 - **独立滚动**：滚轮、Page Up、Page Down 只改变当前镜像的视口位置，源终端保持原位，回到底部即恢复跟随。左键拖选由 App 处理。
-- **焦点尺寸**：App 中聚焦镜像时，源终端按 App 窗格尺寸重排；焦点回到 TUI 或关闭 App 后恢复 TUI 布局。同一时刻只有一个前端决定尺寸。
+- **可见窗格尺寸**：App 在前台时，每个可见的 TUI 镜像按自己的窗格尺寸持续渲染。拖动分隔线时重新测量，隐藏窗格保留上次的有效尺寸。切回 TUI 后，TUI 当前可见的窗格恢复自己的布局尺寸。
 - **Agent 状态**：App 的 Agents 列表使用源终端的 Agent 名称与状态，同步服务订阅 TUI 状态事件并经 `agents.sock` 推送，布局查询在独立线程运行。
 
 ## 目录结构
@@ -158,7 +158,7 @@ herdr plugin link --enabled "$PWD/plugin"
 - **手动连接**：TUI 用 `hc: attach a terminal` 选终端，App 用命令面板的「连接 TUI 终端」；App 入口支持空窗口。
 - **右键**：镜像中右键打开 App 菜单，选择 **Send right-clicks to pane** 后右键事件转发给源程序。设置按终端保存在 `herdr.right-click` 标签。Shift + 右键始终打开 App 菜单。
 - **选中与滚动**：左键拖选、滚轮、Page Up、Page Down 作用于当前镜像；源终端不受影响。
-- **尺寸**：App 聚焦镜像时源终端按 App 窗格重排，回到 TUI 或关闭 App 后恢复。App 的 Agents 页同样按可见窗格决定尺寸。
+- **尺寸**：打开 App 标签就会调整其中所有可见镜像的源终端尺寸。点选窗格只改变键盘焦点。App 的 Agents 页面也使用实际显示的窗格尺寸。
 - **Agents**：App 的 Agents 列表显示源终端的 Agent 名称与状态，终端在两端之间移动后仍按终端 ID 对应。
 
 ## 故障排查
@@ -168,7 +168,7 @@ herdr plugin link --enabled "$PWD/plugin"
 | 镜像没有随对端出现 | 查看 `~/.local/state/herdr/plugins/local.herdr-bridge/sync.log`；`bash plugin/scripts/ensure-sync.sh` 重新拉起 watcher |
 | 方向开关不生效 | 确认 `sync.json` 是合法 JSON，值为布尔；服务在下一轮同步时读取 |
 | 右键没有到达源程序 | 源程序需开启鼠标上报；镜像需处于实时状态（未滚动到历史） |
-| 镜像尺寸不对 | 确认三个组件都来自同一批补丁；聚焦一次镜像触发重新测量 |
+| 镜像尺寸不对 | 确认 App 和 TUI 都已更新并重启，切到对应标签检查可见窗格 |
 | 需要回到旧版本 | 从 `~/.local/share/herdr-tools/backups/<时间戳>/` 复制回对应路径，再按上文重启 |
 
 映射状态在 `sync-state.json`，watcher 停止时不会清理；删除该文件会重新建立映射。
